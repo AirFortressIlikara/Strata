@@ -32,6 +32,12 @@ int collect_dots(Type w, Arith a, const DotKernel** out, int cap) {
 #ifdef STRATA_QUANT_ARM_TIERS
         neon_dot_table(),
 #endif
+#ifdef STRATA_QUANT_LSX_TIERS
+        lsx_dot_table(),
+#endif
+#ifdef STRATA_QUANT_LASX_TIERS
+        lasx_dot_table(),
+#endif
     };
     return gather(tables, w, a, out, cap, &DotKernel::weight);
 }
@@ -44,6 +50,12 @@ int collect_acts(Type act, Arith a, const ActKernel** out, int cap) {
 #endif
 #ifdef STRATA_QUANT_ARM_TIERS
         neon_act_table(),
+#endif
+#ifdef STRATA_QUANT_LSX_TIERS
+        lsx_act_table(),
+#endif
+#ifdef STRATA_QUANT_LASX_TIERS
+        lasx_act_table(),
 #endif
     };
     return gather(tables, act, a, out, cap, &ActKernel::act);

@@ -19,6 +19,11 @@
 #elif defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
+#elif defined(__loongarch64)
+#define STRATA_QUANT_LOONGARCH64 1
+#if defined(__linux__)
+#include <sys/auxv.h>
+#endif
 #endif
 
 namespace strata::quant {
@@ -100,6 +105,20 @@ Caps probe() {
     sz = sizeof v;
     c.i8mm = sysctlbyname("hw.optional.arm.FEAT_I8MM", &v, &sz, nullptr, 0) == 0 && v;
 #endif
+#elif defined(STRATA_QUANT_LOONGARCH64)
+#if defined(__linux__) && defined(AT_HWCAP)
+    // HWCAP_LOONGARCH_LSX is bit 4 (1 << 4), HWCAP_LOONGARCH_LASX is bit 5 (1 << 5) on Linux LoongArch.
+    const unsigned long hw = getauxval(AT_HWCAP);
+    c.lsx = ((hw & (1ul << 4)) != 0);
+    c.lasx = ((hw & (1ul << 5)) != 0);
+#else
+#if defined(__loongarch_sx)
+    c.lsx = true;
+#endif
+#if defined(__loongarch_asx)
+    c.lasx = true;
+#endif
+#endif
 #endif
     return c;
 }
@@ -117,6 +136,8 @@ Isa best_isa() noexcept {
     if (c.avx2) return Isa::Avx2;
     if (c.avx) return Isa::Avx1;
     if (c.neon && c.dotprod) return Isa::Neon;   // the tier is ggml-cpu's dotprod flavour (the i8mm two-row code is not in it)
+    if (c.lasx) return Isa::Lasx;
+    if (c.lsx) return Isa::Lsx;
     return Isa::Scalar;
 }
 
@@ -132,6 +153,8 @@ bool isa_ok(Isa i) noexcept {
     const Caps& c = caps();
     switch (i) {
         case Isa::Scalar: return true;
+        case Isa::Lsx: return c.lsx;
+        case Isa::Lasx: return c.lasx;
         case Isa::Neon: return c.neon && c.dotprod;
         case Isa::Avx1: return c.avx;
         case Isa::Avx2: return c.avx2;
@@ -143,6 +166,8 @@ bool isa_ok(Isa i) noexcept {
 const char* isa_name(Isa i) noexcept {
     switch (i) {
         case Isa::Scalar: return "scalar";
+        case Isa::Lsx: return "lsx";
+        case Isa::Lasx: return "lasx";
         case Isa::Neon: return "neon";
         case Isa::Avx1: return "avx";
         case Isa::Avx2: return "avx2";

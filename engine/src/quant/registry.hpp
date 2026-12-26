@@ -43,4 +43,14 @@ DotTable neon_dot_table() noexcept;      // arm/dot_neon.cpp     (Arith::Neon, I
 ActTable neon_act_table() noexcept;      // arm/act_neon.cpp
 #endif
 
+#ifdef STRATA_QUANT_LSX_TIERS
+DotTable lsx_dot_table() noexcept;       // loongarch/dot_lsx.cpp (Arith::Generic, Isa::Lsx)
+ActTable lsx_act_table() noexcept;       // loongarch/act_lsx.cpp (Arith::Generic, Isa::Lsx)
+#endif
+
+#ifdef STRATA_QUANT_LASX_TIERS
+DotTable lasx_dot_table() noexcept;      // loongarch/dot_lasx.cpp (Arith::Generic, Isa::Lasx)
+ActTable lasx_act_table() noexcept;      // loongarch/act_lasx.cpp (Arith::Generic, Isa::Lasx)
+#endif
+
 }  // namespace strata::quant

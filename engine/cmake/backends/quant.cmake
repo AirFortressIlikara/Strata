@@ -128,6 +128,15 @@ macro(strata_quant_layer)
                                   "-march=armv8.2-a+dotprod+fp16;${STRATA_QUANT_NEON_EXTRA}")
     endif()
   endif()
+  if(NOT STRATA_CPU_X86 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(loongarch64|LA64)$")
+    target_sources(strata_quant PRIVATE ${_sq}/src/quant/loongarch/dot_lsx.cpp ${_sq}/src/quant/loongarch/act_lsx.cpp
+                                       ${_sq}/src/quant/loongarch/dot_lasx.cpp ${_sq}/src/quant/loongarch/act_lasx.cpp)
+    target_compile_definitions(strata_quant PRIVATE STRATA_QUANT_LSX_TIERS=1 STRATA_QUANT_LASX_TIERS=1)
+    set_source_files_properties(${_sq}/src/quant/loongarch/dot_lsx.cpp ${_sq}/src/quant/loongarch/act_lsx.cpp
+                                PROPERTIES COMPILE_OPTIONS "-mlsx")
+    set_source_files_properties(${_sq}/src/quant/loongarch/dot_lasx.cpp ${_sq}/src/quant/loongarch/act_lasx.cpp
+                                PROPERTIES COMPILE_OPTIONS "-mlasx")
+  endif()
   add_executable(quant_bench ${_sq}/tests/quant/quant_bench.cpp)   # one-thread GB/s of every kernel (no ggml); not a test
   target_link_libraries(quant_bench PRIVATE strata_quant)
   if(STRATA_BUILD_TESTS)
