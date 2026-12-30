@@ -73,8 +73,11 @@ Long-context repeated prompt syntax: `repeat:256:760,6511,314,9338,369,11751,13,
   - Previous CPU-only baseline (`Q4_LRU=1024 Q4_IOD=2`): `298.6–323.2 ms/tok` (`3.09–3.35 tok/s`).
 - Real 40L `ctx=256` end-to-end (`Q4_LRU=1536 Q4_IOD=4`): `prefill 254` **`192.3 ms`**, decode **`223.1–224.7 ms/tok` (`4.45–4.48 tok/s`, `full_proj=21.5 ms`, `io_wait=0.0 ms`, `hit=315–316/320`)** (vs old `310.0 ms/tok` / `3.23 tok/s`, **`+38.9%`**).
 - Real 40L `ctx=512` end-to-end (`Q4_LRU=1536 Q4_IOD=4`, 8-chunk `full_attn_step`): `prefill 510` **`188.8 ms`**, decode **`221.7–224.8 ms/tok` (`4.45–4.51 tok/s`, `exp=47.8 ms`, `full_proj=21.8 ms`, `io_wait=0.0 ms`, `hit=318–319/320`)**.
-- `full_attn_step` 10-layer scaling (`bench_longctx_fp16`):
-  - `ctx=4096`: `f32` **`26.57 ms`** (`160 MiB`, vs `299.75 ms` baseline), `fp16` **`42.21 ms`** (`80 MiB`, `cos=1.0000000`).
-  - `ctx=8192`: `f32` **`52.16 ms`** (`320 MiB`, vs `564.21 ms` baseline), `fp16` **`83.77 ms`** (`160 MiB`, `cos=1.0000000`).
-  - `ctx=16384`: `fp16` **`166.28 ms`** (`320 MiB`).
+- `full_attn_step` 10-layer scaling (`bench_16k`, 8-chunk OpenMP + LSX):
+  - `ctx=512`: `f32` **`2.47 ms`** (`20 MiB`, `8.5 GB/s`), `fp16` **`3.55 ms`** (`10 MiB`, `3.0 GB/s`).
+  - `ctx=1024`: `f32` **`4.05 ms`** (`40 MiB`, `10.4 GB/s`), `fp16` **`6.06 ms`** (`20 MiB`, `3.5 GB/s`).
+  - `ctx=2048`: `f32` **`8.97 ms`** (`80 MiB`, `9.3 GB/s`), `fp16` **`11.19 ms`** (`40 MiB`, `3.7 GB/s`).
+  - `ctx=4096`: `f32` **`17.30 ms`** (`160 MiB`, vs `26.57 ms` 4-chunk), `fp16` **`22.35 ms`** (`80 MiB`, vs `42.21 ms` 4-chunk).
+  - `ctx=8192`: `f32` **`34.05 ms`** (`320 MiB`, vs `52.16 ms` 4-chunk), `fp16` **`43.44 ms`** (`160 MiB`, vs `83.77 ms` 4-chunk).
+  - `ctx=16384`: `f32` **`63.87 ms`** (`640 MiB`, `10.5 GB/s`), `fp16` **`86.00 ms`** (`320 MiB`, vs `166.28 ms` 4-chunk, **`1.93×`**).
 - Exactness checks: `check_real_exp` `bad=0/64` on all 4 `Compact.strata` codes (`1/3/4/7`); `check_q8fast` `bad_q=0/8192 max_d=0.00000000`.
