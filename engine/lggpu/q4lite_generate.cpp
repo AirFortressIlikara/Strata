@@ -721,6 +721,13 @@ int main(int argc, char** argv) {
 
             auto run_hc_batch = [&](const HcRefs& hr) {
                 const float inv_hc = 1.0f / (float) c.hc;
+                // Dequantize the 4 tiny inject rows ONCE (eliminates 80 * B * 8192 Q8_1 quantizations!).
+                std::vector<float> inj_f((size_t) c.hc * hcD);
+                for (int s = 0; s < c.hc; ++s) {
+                    sk::dequant_sk_row(hr.inject.ptr + (size_t) s * hr.inject.rb,
+                                       static_cast<sk::SkCode>(hr.inject.code),
+                                       inj_f.data() + (size_t) s * hcD, (size_t) hcD);
+                }
 #pragma omp parallel for schedule(static)
                 for (int t = 0; t < B; ++t) {
                     const float* ht = H_b.data() + (size_t) t * hcD;
@@ -732,7 +739,27 @@ int main(int argc, char** argv) {
                         std::memcpy(rt + (size_t) s * c.D, hnt + (size_t) s * c.D, (size_t) c.D * 4);
                         fwht128_inplace(rt + (size_t) s * c.D, c.D);
                     }
-                    q4f::quantize_q8_1_g64_fast(rt, qx_hc_b.data() + (size_t) t * (hcD / sk::SUB_G), (size_t) hcD);
+                    float* at = Alpha_b.data() + (size_t) t * c.hc;
+                    for (int s = 0; s < c.hc; ++s) {
+                        const float* ir = inj_f.data() + (size_t) s * hcD;
+                        float acc = 0.0f;
+#if defined(__loongarch_sx)
+                        __m128 v0 = (__m128) __lsx_vreplgr2vr_w(0);
+                        __m128 v1 = v0;
+                        int j = 0;
+                        for (; j + 8 <= hcD; j += 8) {
+                            v0 = __lsx_vfmadd_s((__m128) __lsx_vld(ir + j, 0), (__m128) __lsx_vld(rt + j, 0), v0);
+                            v1 = __lsx_vfmadd_s((__m128) __lsx_vld(ir + j + 4, 0), (__m128) __lsx_vld(rt + j + 4, 0), v1);
+                        }
+                        float tmp4[4];
+                        __lsx_vst((__m128i) __lsx_vfadd_s(v0, v1), tmp4, 0);
+                        acc = (tmp4[0] + tmp4[1]) + (tmp4[2] + tmp4[3]);
+                        for (; j < hcD; ++j) acc += ir[j] * rt[j];
+#else
+                        for (int j = 0; j < hcD; ++j) acc += ir[j] * rt[j];
+#endif
+                        at[s] = 2.0f * q4r::sigmoidf(acc * inv_hc);
+                    }
                 }
                 q4p::sk_mm_batch(hr.down.ptr, hr.down.code, hr.down.rows, hr.down.cols, hr.down.rb,
                                  B, Rot_hc_b.data(), Mid_b.data(), psc, &ddq, &dgm);
@@ -746,9 +773,6 @@ int main(int argc, char** argv) {
                                  B, Mid_b.data(), G_b.data(), psc, &ddq, &dgm);
 #pragma omp parallel for schedule(static)
                 for (int t = 0; t < B; ++t) {
-                    float* at = Alpha_b.data() + (size_t) t * c.hc;
-                    sk_mv_q8_ref(hr.inject, qx_hc_b.data() + (size_t) t * (hcD / sk::SUB_G), at);
-                    for (int s = 0; s < c.hc; ++s) at[s] = 2.0f * q4r::sigmoidf(at[s] * inv_hc);
                     float* xo = X_b.data() + (size_t) t * c.D;
                     const float* hnt = Hn_b.data() + (size_t) t * hcD;
                     const float* gt = G_b.data() + (size_t) t * hcD;

@@ -826,8 +826,8 @@ inline void full_attn_batch(const q4r::Cfg& c, int pos0, int B,
             return d;
         };
 
-        constexpr int kNB = 512;
-        constexpr int kBM = 128;  // 128 * 8 = 1024 query rows per tile (S_blk = 2 MiB)
+        constexpr int kNB = 1024;
+        constexpr int kBM = 128;  // 128 * 8 = 1024 query rows per tile (S_blk = 4 MiB, halves KV blocks & launches)
         const int M_tot = B * group;
         const int M_pad = ((M_tot + 63) / 64) * 64;
         const int total_k = pos0 + B;
