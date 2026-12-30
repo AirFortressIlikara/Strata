@@ -480,7 +480,7 @@ int main(int argc, char** argv) {
 
     const int n_io_threads = [] {
         const char* s = std::getenv("Q4_IOD");
-        if (!s) return 2;
+        if (!s) return 4;
         int v = std::atoi(s);
         return std::max(1, std::min(v, 8));
     }();
