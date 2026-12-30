@@ -471,11 +471,11 @@ int main(int argc, char** argv) {
 
     g_use_gpu_s6k = [] {
         const char* s = std::getenv("Q4_GPU_S6K");
-        return s && std::atoi(s) != 0;
+        return !s || std::atoi(s) != 0;
     }();
     g_use_gpu_s8k = [] {
         const char* s = std::getenv("Q4_GPU_S8K");
-        return s && std::atoi(s) != 0;
+        return !s || std::atoi(s) != 0;
     }();
 
     const int n_io_threads = [] {
