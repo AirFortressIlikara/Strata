@@ -717,12 +717,83 @@ inline void argmax_s8k_q8_fast(const uint8_t* w, size_t rb, int V, int cols,
     *out_logit = best_logit;
 }
 
-// Fast S1.5 ternary matrix-vector (code=1, 64.1% of Compact.strata experts; 1-row sequential stream).
+// Fast S1.5 ternary matrix-vector (code=1, 64.1% of Compact.strata experts;
+// 1-row sequential stream, zero-stack register-direct LSX packing).
 inline void mv_s15_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
                            const sk::BlockQ8_1_G64* qx, float* y) {
     const int n_sb = cols / 256;
     const size_t sbb = (size_t) strata::q4lite::sk_bytes(1);
     const auto& lut15 = s15_lut();
+#if defined(__loongarch_sx)
+    auto pack_v16 = [](uint64_t lo, uint64_t hi) -> __m128i {
+        __m128i v = __lsx_vreplgr2vr_d((int64_t) lo);
+        return __lsx_vinsgr2vr_d(v, (int64_t) hi, 1);
+    };
+    auto unpack8 = [&](const uint8_t* p, uint64_t& r0, uint64_t& r1, uint64_t& r2,
+                       uint64_t& r3, uint64_t& r4) {
+        const uint64_t w0 = lut15.w[p[0]], w1 = lut15.w[p[1]], w2 = lut15.w[p[2]], w3 = lut15.w[p[3]];
+        const uint64_t w4 = lut15.w[p[4]], w5 = lut15.w[p[5]], w6 = lut15.w[p[6]], w7 = lut15.w[p[7]];
+        r0 = w0 | (w1 << 40);
+        r1 = (w1 >> 24) | (w2 << 16) | (w3 << 56);
+        r2 = (w3 >> 8) | (w4 << 32);
+        r3 = (w4 >> 32) | (w5 << 8) | (w6 << 48);
+        r4 = (w6 >> 16) | (w7 << 24);
+    };
+#pragma omp parallel for schedule(static) if (rows >= 64)
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* row = w + (size_t) r * rb;
+        float sumf = 0.0f;
+        for (int sb = 0; sb < n_sb; ++sb) {
+            const uint8_t* blk = row + (size_t) sb * sbb;
+            const float d0 = sq::fp16_to_fp32((uint16_t) (blk[0] | (blk[1] << 8))) * (1.0f / 255.0f);
+            const uint8_t* pl = blk + 6;
+            const sk::BlockQ8_1_G64* xg = qx + (size_t) sb * 4;
+            uint64_t a0, a1, a2, a3, a4, b0, b1, b2, b3, b4;
+            __m128i acc0 = __lsx_vreplgr2vr_w(0);
+            __m128i acc1 = __lsx_vreplgr2vr_w(0);
+            __m128i acc2 = __lsx_vreplgr2vr_w(0);
+            __m128i acc3 = __lsx_vreplgr2vr_w(0);
+
+            unpack8(pl + 0, a0, a1, a2, a3, a4);
+            acc0 = dot16_i8_small_acc(acc0, pack_v16(a0, a1), __lsx_vld(xg[0].qs, 0));
+            acc0 = dot16_i8_small_acc(acc0, pack_v16(a2, a3), __lsx_vld(xg[0].qs, 16));
+
+            unpack8(pl + 8, b0, b1, b2, b3, b4);
+            acc0 = dot16_i8_small_acc(acc0, pack_v16(a4, b0), __lsx_vld(xg[0].qs, 32));
+            acc0 = dot16_i8_small_acc(acc0, pack_v16(b1, b2), __lsx_vld(xg[0].qs, 48));
+            acc1 = dot16_i8_small_acc(acc1, pack_v16(b3, b4), __lsx_vld(xg[1].qs, 0));
+
+            unpack8(pl + 16, a0, a1, a2, a3, a4);
+            acc1 = dot16_i8_small_acc(acc1, pack_v16(a0, a1), __lsx_vld(xg[1].qs, 16));
+            acc1 = dot16_i8_small_acc(acc1, pack_v16(a2, a3), __lsx_vld(xg[1].qs, 32));
+
+            unpack8(pl + 24, b0, b1, b2, b3, b4);
+            acc1 = dot16_i8_small_acc(acc1, pack_v16(a4, b0), __lsx_vld(xg[1].qs, 48));
+            acc2 = dot16_i8_small_acc(acc2, pack_v16(b1, b2), __lsx_vld(xg[2].qs, 0));
+            acc2 = dot16_i8_small_acc(acc2, pack_v16(b3, b4), __lsx_vld(xg[2].qs, 16));
+
+            unpack8(pl + 32, a0, a1, a2, a3, a4);
+            acc2 = dot16_i8_small_acc(acc2, pack_v16(a0, a1), __lsx_vld(xg[2].qs, 32));
+            acc2 = dot16_i8_small_acc(acc2, pack_v16(a2, a3), __lsx_vld(xg[2].qs, 48));
+
+            unpack8(pl + 40, b0, b1, b2, b3, b4);
+            acc3 = dot16_i8_small_acc(acc3, pack_v16(a4, b0), __lsx_vld(xg[3].qs, 0));
+            acc3 = dot16_i8_small_acc(acc3, pack_v16(b1, b2), __lsx_vld(xg[3].qs, 16));
+            acc3 = dot16_i8_small_acc(acc3, pack_v16(b3, b4), __lsx_vld(xg[3].qs, 32));
+
+            const uint64_t w0 = lut15.w[pl[48]], w1 = lut15.w[pl[49]], w2 = lut15.w[pl[50]], w3 = lut15.w[pl[51]];
+            acc3 = dot16_i8_small_acc(
+                acc3, pack_v16(w0 | (w1 << 40), (w1 >> 24) | (w2 << 16) | (w3 << 56)),
+                __lsx_vld(xg[3].qs, 48));
+
+            sumf += (d0 * (float) blk[2] * xg[0].d) * (float) hsum_i32(acc0);
+            sumf += (d0 * (float) blk[3] * xg[1].d) * (float) hsum_i32(acc1);
+            sumf += (d0 * (float) blk[4] * xg[2].d) * (float) hsum_i32(acc2);
+            sumf += (d0 * (float) blk[5] * xg[3].d) * (float) hsum_i32(acc3);
+        }
+        y[r] = sumf;
+    }
+#else
 #pragma omp parallel for schedule(static) if (rows >= 64)
     for (int r = 0; r < rows; ++r) {
         const uint8_t* row = w + (size_t) r * rb;
@@ -761,6 +832,7 @@ inline void mv_s15_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
         }
         y[r] = sumf;
     }
+#endif
 }
 
 // Fast S2_E8P matrix-vector (code=7, 25.2% of Compact.strata experts; vshuf-free sign unpack).
