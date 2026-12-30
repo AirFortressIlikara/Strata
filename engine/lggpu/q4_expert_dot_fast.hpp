@@ -655,7 +655,9 @@ inline void argmax_s8k_q8_fast(const uint8_t* w, size_t rb, int V, int cols,
     int best_id = 0;
     float best_logit = -1e30f;
 #if defined(__loongarch_sx)
-#pragma omp parallel
+// lm_head (520 MB) is DRAM-bandwidth bound on 2K3000L; 4 threads hits peak 15.4 GB/s
+// (-3.1 ms vs 8 threads contending on the memory controller).
+#pragma omp parallel num_threads(4)
     {
         int local_id = 0;
         float local_best = -1e30f;
