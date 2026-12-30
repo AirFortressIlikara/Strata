@@ -6,13 +6,13 @@ Standalone LoongArch64 LSX + NVMe `O_DIRECT` + `lggpu-rt` runner for Strata `q4_
 
 - `../src/quant/loongarch/{dot_lsx,act_lsx}.cpp`: `Isa::Lsx` tier (12 dot kernels + 3 activation kernels).
 - `q4_expert_dot_fast.hpp`:
-  - `S1.5` ternary (`code=1`, 64.1% of experts): `uint64_t` packed LUT + 33 non-overlapping aligned `uint64_t` stores.
-  - `S2_K..S6_K` (`code=2..6`): register-only LSX unpack + dot (`S6_K` uses overflow-free `lsx_dot4_small` with hoisted constants).
-  - `S2_E8P` (`code=7`, 25.2% of experts): branchless LSX magnitude/sign unpack + dot.
-  - `S8_K` (`code=8`): `dot64_i8_safe` LSX dot.
-  - `fwht128_inplace`, `quantize_q8_1_g64_fast` (`bad_q=0/8192`), `hc_sigmoid_mean_fast` (LSX minimax `expf`).
-- `q4lite_ref.hpp`: `gdn_step` (contiguous `[col][row]` + LSX + OpenMP) and `full_attn_step` (contiguous `[kv_head][pos][hd]`, GQA-fused 2-pass OpenMP + LSX, optional FP16 KV cache with branchless LSX decode).
-- `q4lite_generate.cpp`: full 40-layer runner with pre-resolved `LayerRefs`, zero-copy multi-thread `O_DIRECT` `IoPool`, configurable LRU cache, `shared_expert` I/O overlap, `PLE-Q4.gguf` layer-2 injection, `repeat:N:...` long-context prompts, `Q4_REP_PEN`, and `Q4_STREAM=1`.
+  - `S1.5` ternary (`code=1`, 64.1% of experts): zero-stack register-direct LSX packing + 24 KB L1-hot zero-shift LUT (`lut15.sh[8][256]` + `lut15.rsh[4][256]`) + overflow-free `int16` group accumulation (`0.501 ms` single-core `1024×2048`, `3.68×` vs scalar).
+  - `S2_K..S6_K` (`code=2..6`): vshuf-free register-only LSX unpack + overflow-free `int16` accumulation (`S3_K` uses 2 KB `k_bit4_mask[256]` LUT; `S4_K` max `|h|=15240`).
+  - `S2_E8P` (`code=7`, 25.2% of experts): 2 KB `k_sign_mask[256]` LUT + unrolled `k=0..3` + `int16` accumulation.
+  - `S8_K` (`code=8`): `dot64_i8_safe` LSX dot + 4-thread `lm_head` argmax (`15.2–15.4 GB/s`).
+  - `fwht128_inplace`, `quantize_q8_1_g64_fast` (`bad_q=0/8192`), parallel `hc_sigmoid_mean_fast`, `moe_silu_mul_fp16_fast` (shared LSX minimax `expf`).
+- `q4lite_ref.hpp`: `gdn_step` (contiguous `[col][row]` + LSX + OpenMP `conv1d` with reused thread-local scratch) and `full_attn_step` (contiguous `[kv_head][pos][hd]`, GQA-fused 2-pass OpenMP + LSX, optional FP16 KV cache with branchless LSX decode).
+- `q4lite_generate.cpp`: full 40-layer runner with default-ON LG200 GPU `S6_K`/`S8_K` offload (`lggpu_gemv_s6k` `15.96 GB/s raw`, `lggpu_gemv_s8k` `15.47 GB/s raw`), pre-resolved `LayerRefs`, zero-copy multi-thread `O_DIRECT` `IoPool`, configurable LRU cache, `shared_expert` I/O overlap, `PLE-Q4.gguf` layer-2 injection, `repeat:N:...` long-context prompts, `Q4_REP_PEN`, and `Q4_STREAM=1`.
 - `q4_chat.py`: zero-dependency (Python stdlib) streaming chat wrapper using Qwen `<|im_start|>` template and `tokenizer.json`.
 
 ## Build
@@ -53,8 +53,10 @@ Long-context repeated prompt syntax: `repeat:256:760,6511,314,9338,369,11751,13,
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `Q4_LRU` | `512` | Expert LRU cache slots (`64..1024`; `1024` recommended on 5.8 GiB LG200) |
-| `Q4_IOD` | `2` | Persistent zero-copy `O_DIRECT` IO worker threads (`1..8`; `2` optimal on 4-core LA664) |
+| `Q4_LRU` | `512` | Expert LRU cache slots (`64..2048`; `1536` recommended on 5.8 GiB LG200) |
+| `Q4_IOD` | `4` | Persistent zero-copy `O_DIRECT` IO worker threads (`1..8`; `4` default, `6` trims cold prefill `io_wait` another `5–8 ms`) |
+| `Q4_GPU_S6K` | `1` | Offload `S6_K` projections (`in_proj_qkv+in_proj_z`) to LG200 `lggpu_gemv_s6k` (`=0` disables) |
+| `Q4_GPU_S8K` | `1` | Offload `S8_K` projections (`out_proj`, `q/k/v/o_proj`) to LG200 `lggpu_gemv_s8k` (`=0` disables; tiny `1 MiB` `sh_*` stay on CPU) |
 | `Q4_KV_FP16` | `0` | Store full-attention KV cache in FP16 (`20 KiB/tok` vs `40 KiB/tok`, `cos=1.0000000`) |
 | `Q4_REP_PEN` | `1.0` | Repetition penalty over last 64 tokens (`1.0` = exact greedy) |
 | `Q4_STREAM` | `0` | Emit `TOK <id> <ms>` immediately with `fflush` and stop on EOS/`<\|im_end\|>`/`<\|endoftext\|>` |
@@ -65,7 +67,10 @@ Long-context repeated prompt syntax: `repeat:256:760,6511,314,9338,369,11751,13,
 
 ## Verified LG200 Results (`Qwen4-35B-A3B-Compact.strata` 40L + `PLE-Q4.gguf`, `O_DIRECT=1`)
 
-- Decode steady-state (`Q4_LRU=1024 Q4_IOD=2 OMP_WAIT_POLICY=ACTIVE`): **`298.6–323.2 ms/tok` (`3.09–3.35 tok/s`)**; warm LRU **`279.0 ms/tok` (`3.58 tok/s`, `hit=316/320`)**.
+- Decode steady-state (`Q4_LRU=1536 Q4_IOD=4..6 OMP_WAIT_POLICY=ACTIVE`, default `Q4_GPU_S6K=1 Q4_GPU_S8K=1`):
+  - **`235.4–235.7 ms/tok` (`4.24–4.25 tok/s`)** end-to-end (`io_wait ~7–8 ms`); compute-only **`218–220 ms/tok` (`4.54 tok/s`)**.
+  - Per-stage breakdown: `gdn_proj` **`63.4 ms`** (`gdn_core 5.9–6.4 ms`), `exp` **`48.9–52.8 ms`**, `lm_head` **`34.1–34.6 ms`** (`15.2 GB/s`), `hc1+hc2` **`32.3–32.7 ms`**, `full_proj` **`19.9–20.1 ms`**, `sh` **`11.6–12.0 ms`**, `rtr` **`4.5 ms`**, `ple` **`2.0 ms`**.
+  - Previous CPU-only baseline (`Q4_LRU=1024 Q4_IOD=2`): `298.6–323.2 ms/tok` (`3.09–3.35 tok/s`).
 - Real 40L `ctx=256` end-to-end: `prefill 224` **`300.9 ms`**, `gen 6` **`310.0 ms` (`3.23 tok/s`)**.
 - `full_attn_step` 10-layer scaling (`bench_longctx_fp16`):
   - `ctx=4096`: `f32` **`26.57 ms`** (`160 MiB`, vs `299.75 ms` baseline), `fp16` **`42.21 ms`** (`80 MiB`, `cos=1.0000000`).
