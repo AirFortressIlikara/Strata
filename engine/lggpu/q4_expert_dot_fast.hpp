@@ -548,4 +548,175 @@ inline void hc_sigmoid_mean_fast(float* out, const float* hn, const float* g, in
 #endif
 }
 
+// Fast S6_K matrix-vector (1-row sequential stream for LA664 prefetcher;
+// hoists all 10 LSX unpack constants outside the row loop, zero code switch).
+inline void mv_s6k_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
+                           const sk::BlockQ8_1_G64* qx, float* y) {
+    const int n_sb = cols / 256;
+    constexpr size_t sbb = 198u;
+#if defined(__loongarch_sx)
+    static const uint8_t k_lo[16] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7};
+    static const uint8_t k_hi[16] = {8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15};
+    static const uint8_t k_b4[16] = {0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4};
+    static const uint8_t k_sh2_lo[16] = {0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6};
+    static const uint8_t k_qh0[16] = {0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3};
+    static const uint8_t k_qh1[16] = {4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7};
+    static const uint8_t k_qh2[16] = {8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11};
+    static const uint8_t k_qh3[16] = {12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15};
+    const __m128i m4 = __lsx_vreplgr2vr_b(0x0F);
+    const __m128i m2 = __lsx_vreplgr2vr_b(0x03);
+    const __m128i sl = __lsx_vld(k_lo, 0);
+    const __m128i sh = __lsx_vld(k_hi, 0);
+    const __m128i b4 = __lsx_vld(k_b4, 0);
+    const __m128i sh2_lo = __lsx_vld(k_sh2_lo, 0);
+    const __m128i qh_idx0 = __lsx_vld(k_qh0, 0);
+    const __m128i qh_idx1 = __lsx_vld(k_qh1, 0);
+    const __m128i qh_idx2 = __lsx_vld(k_qh2, 0);
+    const __m128i qh_idx3 = __lsx_vld(k_qh3, 0);
+
+#pragma omp parallel for schedule(static) if (rows >= 64)
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* row = w + (size_t) r * rb;
+        float sumf = 0.0f;
+        for (int sb = 0; sb < n_sb; ++sb) {
+            const uint8_t* blk = row + (size_t) sb * sbb;
+            const float d0 = sq::fp16_to_fp32((uint16_t) (blk[0] | (blk[1] << 8))) * (1.0f / 255.0f);
+            const uint8_t* pl = blk + 6;
+            const sk::BlockQ8_1_G64* xg = qx + (size_t) sb * 4;
+            for (int g = 0; g < 4; ++g) {
+                const __m128i lo0 = __lsx_vld(pl + g * 32, 0);
+                const __m128i lo1 = __lsx_vld(pl + g * 32, 16);
+                const __m128i u0 = __lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(lo0, lo0, sl), b4), m4);
+                const __m128i u1 = __lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(lo0, lo0, sh), b4), m4);
+                const __m128i u2 = __lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(lo1, lo1, sl), b4), m4);
+                const __m128i u3 = __lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(lo1, lo1, sh), b4), m4);
+                const __m128i hi = __lsx_vld(pl + 128 + g * 16, 0);
+                const __m128i h0 = __lsx_vslli_b(__lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(hi, hi, qh_idx0), sh2_lo), m2), 4);
+                const __m128i h1 = __lsx_vslli_b(__lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(hi, hi, qh_idx1), sh2_lo), m2), 4);
+                const __m128i h2 = __lsx_vslli_b(__lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(hi, hi, qh_idx2), sh2_lo), m2), 4);
+                const __m128i h3 = __lsx_vslli_b(__lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(hi, hi, qh_idx3), sh2_lo), m2), 4);
+                const int32_t dot_u = lsx_dot4_small(__lsx_vor_v(u0, h0), __lsx_vor_v(u1, h1),
+                                                     __lsx_vor_v(u2, h2), __lsx_vor_v(u3, h3), xg[g].qs);
+                sumf += (d0 * (float) blk[2 + g]) * ((float) dot_u * xg[g].d - 31.5f * xg[g].s);
+            }
+        }
+        y[r] = sumf;
+    }
+#else
+#pragma omp parallel for schedule(static) if (rows >= 64)
+    for (int r = 0; r < rows; ++r) {
+        y[r] = dot_expert_row_q8(6, w + (size_t) r * rb, cols, qx, nullptr);
+    }
+#endif
+}
+
+// Fast S8_K matrix-vector (1-row sequential stream for LA664 prefetcher;
+// uses overflow-free dot16_i8_small_acc since q8_1 is clamped to [-127, 127]).
+inline void mv_s8k_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
+                           const sk::BlockQ8_1_G64* qx, float* y) {
+    const int n_sb = cols / 256;
+    constexpr size_t sbb = 262u;
+#if defined(__loongarch_sx)
+#pragma omp parallel for schedule(static) if (rows >= 64)
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* row = w + (size_t) r * rb;
+        float sumf = 0.0f;
+        for (int sb = 0; sb < n_sb; ++sb) {
+            const uint8_t* blk = row + (size_t) sb * sbb;
+            const float d0 = sq::fp16_to_fp32((uint16_t) (blk[0] | (blk[1] << 8))) * (1.0f / 255.0f);
+            const uint8_t* pl = blk + 6;
+            const sk::BlockQ8_1_G64* xg = qx + (size_t) sb * 4;
+            for (int g = 0; g < 4; ++g) {
+                const int go = g * 64;
+                __m128i acc = __lsx_vreplgr2vr_w(0);
+                acc = dot16_i8_small_acc(acc, __lsx_vld(pl + go, 0), __lsx_vld(xg[g].qs, 0));
+                acc = dot16_i8_small_acc(acc, __lsx_vld(pl + go, 16), __lsx_vld(xg[g].qs, 16));
+                acc = dot16_i8_small_acc(acc, __lsx_vld(pl + go, 32), __lsx_vld(xg[g].qs, 32));
+                acc = dot16_i8_small_acc(acc, __lsx_vld(pl + go, 48), __lsx_vld(xg[g].qs, 48));
+                sumf += (d0 * (float) blk[2 + g] * xg[g].d) * (float) hsum_i32(acc);
+            }
+        }
+        y[r] = sumf;
+    }
+#else
+#pragma omp parallel for schedule(static) if (rows >= 64)
+    for (int r = 0; r < rows; ++r) {
+        y[r] = dot_expert_row_q8(8, w + (size_t) r * rb, cols, qx, nullptr);
+    }
+#endif
+}
+
+// Fast S8_K 1-row sequential greedy argmax for lm_head.
+inline void argmax_s8k_q8_fast(const uint8_t* w, size_t rb, int V, int cols,
+                               const sk::BlockQ8_1_G64* qx, const uint8_t* pen_mask,
+                               float rep_pen, int* out_id, float* out_logit) {
+    const int n_sb = cols / 256;
+    constexpr size_t sbb = 262u;
+    int best_id = 0;
+    float best_logit = -1e30f;
+#if defined(__loongarch_sx)
+#pragma omp parallel
+    {
+        int local_id = 0;
+        float local_best = -1e30f;
+#pragma omp for schedule(static)
+        for (int v = 0; v < V; ++v) {
+            const uint8_t* row = w + (size_t) v * rb;
+            float sumf = 0.0f;
+            for (int sb = 0; sb < n_sb; ++sb) {
+                const uint8_t* blk = row + (size_t) sb * sbb;
+                const float d0 = sq::fp16_to_fp32((uint16_t) (blk[0] | (blk[1] << 8))) * (1.0f / 255.0f);
+                const uint8_t* pl = blk + 6;
+                const sk::BlockQ8_1_G64* xg = qx + (size_t) sb * 4;
+                for (int g = 0; g < 4; ++g) {
+                    const int go = g * 64;
+                    __m128i acc = __lsx_vreplgr2vr_w(0);
+                    acc = dot16_i8_small_acc(acc, __lsx_vld(pl + go, 0), __lsx_vld(xg[g].qs, 0));
+                    acc = dot16_i8_small_acc(acc, __lsx_vld(pl + go, 16), __lsx_vld(xg[g].qs, 16));
+                    acc = dot16_i8_small_acc(acc, __lsx_vld(pl + go, 32), __lsx_vld(xg[g].qs, 32));
+                    acc = dot16_i8_small_acc(acc, __lsx_vld(pl + go, 48), __lsx_vld(xg[g].qs, 48));
+                    sumf += (d0 * (float) blk[2 + g] * xg[g].d) * (float) hsum_i32(acc);
+                }
+            }
+            if (pen_mask && pen_mask[v]) sumf = (sumf > 0.0f) ? (sumf / rep_pen) : (sumf * rep_pen);
+            if (sumf > local_best) {
+                local_best = sumf;
+                local_id = v;
+            }
+        }
+#pragma omp critical
+        {
+            if (local_best > best_logit) {
+                best_logit = local_best;
+                best_id = local_id;
+            }
+        }
+    }
+#else
+#pragma omp parallel
+    {
+        int local_id = 0;
+        float local_best = -1e30f;
+#pragma omp for schedule(static)
+        for (int v = 0; v < V; ++v) {
+            float val = dot_expert_row_q8(8, w + (size_t) v * rb, cols, qx, nullptr);
+            if (pen_mask && pen_mask[v]) val = (val > 0.0f) ? (val / rep_pen) : (val * rep_pen);
+            if (val > local_best) {
+                local_best = val;
+                local_id = v;
+            }
+        }
+#pragma omp critical
+        {
+            if (local_best > best_logit) {
+                best_logit = local_best;
+                best_id = local_id;
+            }
+        }
+    }
+#endif
+    *out_id = best_id;
+    *out_logit = best_logit;
+}
+
 }  // namespace strata::lggpu::q4fast

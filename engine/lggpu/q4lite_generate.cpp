@@ -118,9 +118,15 @@ static TensorRef resolve_sk(const q4::Q4File& f, const uint8_t* mmap_base, const
 }
 
 static inline void sk_mv_q8_ref(const TensorRef& t, const sk::BlockQ8_1_G64* qx, float* y) {
+    if (t.code == 6) {
+        q4f::mv_s6k_q8_fast(t.ptr, t.rb, t.rows, t.cols, qx, y);
+    } else if (t.code == 8) {
+        q4f::mv_s8k_q8_fast(t.ptr, t.rb, t.rows, t.cols, qx, y);
+    } else {
 #pragma omp parallel for schedule(static) if (t.rows >= 64)
-    for (int r = 0; r < t.rows; ++r) {
-        y[r] = q4f::dot_expert_row_q8(t.code, t.ptr + (size_t) r * t.rb, t.cols, qx, nullptr);
+        for (int r = 0; r < t.rows; ++r) {
+            y[r] = q4f::dot_expert_row_q8(t.code, t.ptr + (size_t) r * t.rb, t.cols, qx, nullptr);
+        }
     }
 }
 
@@ -808,29 +814,9 @@ int main(int argc, char** argv) {
                 if (tid >= 0 && tid < V) pen_mask[(size_t) tid] = 1;
             }
         }
-#pragma omp parallel
-        {
-            int local_id = 0;
-            float local_best = -1e30f;
-#pragma omp for schedule(static)
-            for (int v = 0; v < V; ++v) {
-                float val = q4f::dot_expert_row_q8(8, lm_base + (size_t) v * emb_rb, c.D, qx_lm.data(), nullptr);
-                if (rep_pen > 1.0f && pen_mask[(size_t) v]) {
-                    val = (val > 0.0f) ? (val / rep_pen) : (val * rep_pen);
-                }
-                if (val > local_best) {
-                    local_best = val;
-                    local_id = v;
-                }
-            }
-#pragma omp critical
-            {
-                if (local_best > best_logit) {
-                    best_logit = local_best;
-                    best_id = local_id;
-                }
-            }
-        }
+        q4f::argmax_s8k_q8_fast(lm_base, emb_rb, V, c.D, qx_lm.data(),
+                                (rep_pen > 1.0f) ? pen_mask.data() : nullptr,
+                                rep_pen, &best_id, &best_logit);
         recent_toks.push_back(best_id);
         const double t_lm_ms = ms_since(tl);
         const double t_step_ms = ms_since(t_step0);
