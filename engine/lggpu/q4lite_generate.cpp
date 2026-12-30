@@ -824,7 +824,7 @@ int main(int argc, char** argv) {
 
                 t0 = Clock::now();
                 run_hc_batch(lr.mlp_hc);
-                q4p::bf16_mm_batch(lr.router_w, c.n_exp, c.D, B, X_b.data(), Rlog_b.data());
+                q4p::bf16_mm_batch(lr.router_w, c.n_exp, c.D, B, X_b.data(), Rlog_b.data(), &psc, &ddq, &dgm);
 #pragma omp parallel for schedule(static)
                 for (int t = 0; t < B; ++t) {
                     std::memcpy(X_rot_b.data() + (size_t) t * c.D, X_b.data() + (size_t) t * c.D, (size_t) c.D * 4);

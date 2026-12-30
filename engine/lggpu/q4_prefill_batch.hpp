@@ -139,8 +139,99 @@ inline void sk_mm_batch(const uint8_t* w_ptr, int code, int rows, int cols, size
 }
 
 // Batched bf16 matmul: Y[B, rows] = X[B, cols] * W[rows, cols]^T.
-inline void bf16_mm_batch(const uint8_t* raw, int rows, int cols, int B, const float* X, float* Y) {
+// Offloads 64-aligned matrices (e.g. router_w [256, 2048]) to LG200 GPU lggpu_gemm_w8a8 when B >= 64.
+inline void bf16_mm_batch(const uint8_t* raw, int rows, int cols, int B, const float* X, float* Y,
+                          ProjScratch* sc = nullptr, double* t_dq = nullptr, double* t_gemm = nullptr) {
     const auto* w = reinterpret_cast<const uint16_t*>(raw);
+    if (sc && B >= 64 && rows >= 64 && (rows % 64) == 0 && (cols % 64) == 0) {
+        const int mp = ((B + 63) / 64) * 64;
+        auto td0 = std::chrono::steady_clock::now();
+        sc->ensure_w(rows, cols);
+#pragma omp parallel for schedule(static)
+        for (int r = 0; r < rows; ++r) {
+            const uint16_t* wr = w + (size_t) r * cols;
+            float row_f[4096];
+            std::vector<float> row_vec;
+            float* rp = (cols <= 4096) ? row_f : (row_vec.resize((size_t) cols), row_vec.data());
+            float amax = 0.0f;
+#if defined(__loongarch_sx)
+            const __m128i z = __lsx_vreplgr2vr_w(0);
+            const __m128i absm = __lsx_vreplgr2vr_w(0x7fffffff);
+            __m128 vm = (__m128) z;
+            int c = 0;
+            for (; c + 8 <= cols; c += 8) {
+                const __m128i u = __lsx_vld(wr + c, 0);
+                const __m128 f0 = (__m128) __lsx_vslli_w(__lsx_vilvl_h(z, u), 16);
+                const __m128 f1 = (__m128) __lsx_vslli_w(__lsx_vilvh_h(z, u), 16);
+                __lsx_vst((__m128i) f0, rp + c, 0);
+                __lsx_vst((__m128i) f1, rp + c + 4, 0);
+                vm = __lsx_vfmax_s(vm, (__m128) __lsx_vand_v((__m128i) f0, absm));
+                vm = __lsx_vfmax_s(vm, (__m128) __lsx_vand_v((__m128i) f1, absm));
+            }
+            float tmp4[4];
+            __lsx_vst((__m128i) vm, tmp4, 0);
+            amax = std::max(std::max(tmp4[0], tmp4[1]), std::max(tmp4[2], tmp4[3]));
+            for (; c < cols; ++c) {
+                uint32_t u = (uint32_t) wr[c] << 16;
+                float wf;
+                std::memcpy(&wf, &u, 4);
+                rp[c] = wf;
+                amax = std::max(amax, std::fabs(wf));
+            }
+#else
+            for (int c = 0; c < cols; ++c) {
+                uint32_t u = (uint32_t) wr[c] << 16;
+                float wf;
+                std::memcpy(&wf, &u, 4);
+                rp[c] = wf;
+                amax = std::max(amax, std::fabs(wf));
+            }
+#endif
+            const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            sc->w_scale[r] = d;
+            int8_t* dst = sc->w_i8.data() + (size_t) r * cols;
+#if defined(__loongarch_sx)
+            int32_t inv_b;
+            std::memcpy(&inv_b, &inv, 4);
+            const __m128 vinv = (__m128) __lsx_vreplgr2vr_w(inv_b);
+            const __m128i cmin = __lsx_vreplgr2vr_w(-127);
+            const __m128i cmax = __lsx_vreplgr2vr_w(127);
+            int c2 = 0;
+            for (; c2 + 16 <= cols; c2 += 16) {
+                const __m128i q0 = __lsx_vmin_w(__lsx_vmax_w(__lsx_vftint_w_s(__lsx_vfmul_s((__m128) __lsx_vld(rp + c2 + 0, 0), vinv)), cmin), cmax);
+                const __m128i q1 = __lsx_vmin_w(__lsx_vmax_w(__lsx_vftint_w_s(__lsx_vfmul_s((__m128) __lsx_vld(rp + c2 + 4, 0), vinv)), cmin), cmax);
+                const __m128i q2 = __lsx_vmin_w(__lsx_vmax_w(__lsx_vftint_w_s(__lsx_vfmul_s((__m128) __lsx_vld(rp + c2 + 8, 0), vinv)), cmin), cmax);
+                const __m128i q3 = __lsx_vmin_w(__lsx_vmax_w(__lsx_vftint_w_s(__lsx_vfmul_s((__m128) __lsx_vld(rp + c2 + 12, 0), vinv)), cmin), cmax);
+                __lsx_vst(__lsx_vpickev_b(__lsx_vpickev_h(q3, q2), __lsx_vpickev_h(q1, q0)), dst + c2, 0);
+            }
+            for (; c2 < cols; ++c2) {
+                dst[c2] = (int8_t) std::max(-127L, std::min(127L, std::lrintf(rp[c2] * inv)));
+            }
+#else
+            for (int c2 = 0; c2 < cols; ++c2) {
+                dst[c2] = (int8_t) std::max(-127L, std::min(127L, std::lrintf(rp[c2] * inv)));
+            }
+#endif
+        }
+        if (t_dq) *t_dq += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+        const float* xp = X;
+        float* yp = Y;
+        if (mp != B) {
+            sc->a_pad.assign((size_t) mp * cols, 0.0f);
+            std::memcpy(sc->a_pad.data(), X, (size_t) B * cols * 4);
+            sc->y_pad.resize((size_t) mp * rows);
+            xp = sc->a_pad.data();
+            yp = sc->y_pad.data();
+        }
+        auto tg0 = std::chrono::steady_clock::now();
+        const bool ok = lggpu_gemm_w8a8(mp, rows, cols, xp, sc->w_i8.data(), sc->w_scale.data(), yp, nullptr, 0, false);
+        if (t_gemm) *t_gemm += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+        if (ok) {
+            if (mp != B) std::memcpy(Y, yp, (size_t) B * rows * 4);
+            return;
+        }
+    }
 #pragma omp parallel for schedule(static) if (rows >= 32)
     for (int r = 0; r < rows; ++r) {
         const uint16_t* wr = w + (size_t) r * cols;
@@ -761,13 +852,13 @@ inline void full_attn_batch(const q4r::Cfg& c, int pos0, int B,
 
         bool gpu_ok = true;
         for (int kh = 0; kh < c.n_kv && gpu_ok; ++kh) {
-            // Quantize Q_grp [B*group, hd] once for this kv_head.
+            // Quantize Q_grp [B*group, hd] once for this kv_head (fuse attention scale into q_sc).
 #pragma omp parallel for schedule(static)
             for (int t = 0; t < B; ++t) {
                 const float* qb = q_buf.data() + (size_t) t * qdim + (size_t) (kh * group) * hd;
                 for (int g = 0; g < group; ++g) {
                     const int r = t * group + g;
-                    q_sc[r] = quant_row_i8(qb + (size_t) g * hd, q_i8.data() + (size_t) r * hd, hd);
+                    q_sc[r] = quant_row_i8(qb + (size_t) g * hd, q_i8.data() + (size_t) r * hd, hd) * scale;
                 }
             }
             if (M_pad > M_tot) {
@@ -848,13 +939,12 @@ inline void full_attn_batch(const q4r::Cfg& c, int pos0, int B,
                         }
                         float m_new = m_acc[r];
                         for (int j = 0; j < j_end; ++j) {
-                            const float scv = sr[j] * scale;
-                            if (scv > m_new) m_new = scv;
+                            if (sr[j] > m_new) m_new = sr[j];
                         }
                         const float alpha = (m_acc[r] <= -1e29f) ? 0.0f : fast_expf(m_acc[r] - m_new);
                         float l_new = l_acc[r] * alpha;
                         for (int j = 0; j < j_end; ++j) {
-                            const float e = fast_expf(sr[j] * scale - m_new);
+                            const float e = fast_expf(sr[j] - m_new);
                             pr[j] = e;
                             l_new += e;
                         }
@@ -863,7 +953,18 @@ inline void full_attn_batch(const q4r::Cfg& c, int pos0, int B,
                         l_acc[r] = l_new;
                         if (alpha != 1.0f) {
                             float* oa = o_acc.data() + (size_t) r * hd;
+#if defined(__loongarch_sx)
+                            int32_t ab;
+                            std::memcpy(&ab, &alpha, 4);
+                            const __m128 va = (__m128) __lsx_vreplgr2vr_w(ab);
+                            int d = 0;
+                            for (; d + 4 <= hd; d += 4) {
+                                __lsx_vst((__m128i) __lsx_vfmul_s((__m128) __lsx_vld(oa + d, 0), va), oa + d, 0);
+                            }
+                            for (; d < hd; ++d) oa[d] *= alpha;
+#else
                             for (int d = 0; d < hd; ++d) oa[d] *= alpha;
+#endif
                         }
                     }
                     for (int ri = mq_valid; ri < mq_pad; ++ri) {
@@ -882,7 +983,15 @@ inline void full_attn_batch(const q4r::Cfg& c, int pos0, int B,
                         const int r = r0 + ri;
                         float* oa = o_acc.data() + (size_t) r * hd;
                         const float* ob = o_blk.data() + (size_t) ri * hd;
+#if defined(__loongarch_sx)
+                        int d = 0;
+                        for (; d + 4 <= hd; d += 4) {
+                            __lsx_vst((__m128i) __lsx_vfadd_s((__m128) __lsx_vld(oa + d, 0), (__m128) __lsx_vld(ob + d, 0)), oa + d, 0);
+                        }
+                        for (; d < hd; ++d) oa[d] += ob[d];
+#else
                         for (int d = 0; d < hd; ++d) oa[d] += ob[d];
+#endif
                     }
                 }
             }
