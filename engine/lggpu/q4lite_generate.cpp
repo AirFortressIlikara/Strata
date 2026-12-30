@@ -135,6 +135,45 @@ static inline void sk_mv_ref(const TensorRef& t, const float* x, float* y, sk::B
     sk_mv_q8_ref(t, qx_tmp, y);
 }
 
+static bool g_use_gpu_s6k = false;
+static bool g_use_gpu_s8k = false;
+
+static inline bool sk_mv_gpu(const TensorRef& t, const float* x, float* y) {
+    if (t.code == 6) {
+        return g_use_gpu_s6k && t.ptr && (t.cols % 256 == 0) &&
+               lggpu_gemv_s6k(t.rows, t.cols, t.ptr, x, y, nullptr, 0);
+    }
+    if (t.code == 8) {
+        return g_use_gpu_s8k && t.ptr && (t.cols % 256 == 0) &&
+               lggpu_gemv_s8k(t.rows, t.cols, t.ptr, x, y, nullptr, 0);
+    }
+    return false;
+}
+
+static inline bool sk_mv_gpu2(const TensorRef& t0, const TensorRef& t1, const float* x, float* y0, float* y1) {
+    if (t0.code != t1.code || t0.cols != t1.cols || (t0.cols % 256 != 0)) return false;
+    const int64_t ns[2] = {t0.rows, t1.rows};
+    const void* ws[2] = {t0.ptr, t1.ptr};
+    float* ys[2] = {y0, y1};
+    if (t0.code == 6) return g_use_gpu_s6k && lggpu_gemv_s6k_multi(2, ns, t0.cols, ws, x, ys, nullptr);
+    if (t0.code == 8) return g_use_gpu_s8k && lggpu_gemv_s8k_multi(2, ns, t0.cols, ws, x, ys, nullptr);
+    return false;
+}
+
+static inline bool sk_mv_gpu3(const TensorRef& t0, const TensorRef& t1, const TensorRef& t2,
+                              const float* x, float* y0, float* y1, float* y2) {
+    if (t0.code != t1.code || t0.code != t2.code ||
+        t0.cols != t1.cols || t0.cols != t2.cols || (t0.cols % 256 != 0)) {
+        return false;
+    }
+    const int64_t ns[3] = {t0.rows, t1.rows, t2.rows};
+    const void* ws[3] = {t0.ptr, t1.ptr, t2.ptr};
+    float* ys[3] = {y0, y1, y2};
+    if (t0.code == 6) return g_use_gpu_s6k && lggpu_gemv_s6k_multi(3, ns, t0.cols, ws, x, ys, nullptr);
+    if (t0.code == 8) return g_use_gpu_s8k && lggpu_gemv_s8k_multi(3, ns, t0.cols, ws, x, ys, nullptr);
+    return false;
+}
+
 struct HcRefs {
     const float* norm_w = nullptr;
     TensorRef down;
@@ -429,6 +468,15 @@ int main(int argc, char** argv) {
         ~IoPool() { shutdown(); }
     };
 
+    g_use_gpu_s6k = [] {
+        const char* s = std::getenv("Q4_GPU_S6K");
+        return s && std::atoi(s) != 0;
+    }();
+    g_use_gpu_s8k = [] {
+        const char* s = std::getenv("Q4_GPU_S8K");
+        return s && std::atoi(s) != 0;
+    }();
+
     const int n_io_threads = [] {
         const char* s = std::getenv("Q4_IOD");
         if (!s) return 2;
@@ -517,6 +565,10 @@ int main(int argc, char** argv) {
         ple_ref.conv1d_w = reinterpret_cast<const float*>(sec1_ptr(f, mmap_base, P + ".conv1d.weight"));
     }
 
+    if (g_use_gpu_s6k || g_use_gpu_s8k) {
+        std::printf("Q4_GPU_S6K=%d Q4_GPU_S8K=%d\n", (int) g_use_gpu_s6k, (int) g_use_gpu_s8k);
+    }
+
     const int max_q_cols = std::max({c.hcD(), c.q_dim(), c.gdn_vdim(), c.I_sh, fc.ple_dim, c.D});
     std::vector<sk::BlockQ8_1_G64> qx_tmp((size_t) max_q_cols / sk::SUB_G);
     std::vector<sk::BlockQ8_1_G64> qx_lm((size_t) c.D / sk::SUB_G);
@@ -584,18 +636,25 @@ int main(int argc, char** argv) {
             q4f::quantize_q8_1_g64_fast(x_rot.data(), qx_rot.data(), (size_t) c.D);
             if (c.is_full(il)) {
                 auto tfp = Clock::now();
-                sk_mv_q8_ref(lr.q_proj, qx_rot.data(), q_raw.data());
-                sk_mv_q8_ref(lr.k_proj, qx_rot.data(), k_raw.data());
-                sk_mv_q8_ref(lr.v_proj, qx_rot.data(), v_raw.data());
+                if (!sk_mv_gpu3(lr.q_proj, lr.k_proj, lr.v_proj, x_rot.data(),
+                                q_raw.data(), k_raw.data(), v_raw.data())) {
+                    sk_mv_q8_ref(lr.q_proj, qx_rot.data(), q_raw.data());
+                    sk_mv_q8_ref(lr.k_proj, qx_rot.data(), k_raw.data());
+                    sk_mv_q8_ref(lr.v_proj, qx_rot.data(), v_raw.data());
+                }
                 q4r::full_attn_step(c, step, q_raw.data(), k_raw.data(), v_raw.data(), lr.q_norm, lr.k_norm, attn_st[il],
                                     attn_y.data());
                 fwht128_inplace(attn_y.data(), c.q_dim());  // o_proj is stored in the FWHT-128 domain on K
-                sk_mv_ref(lr.o_proj, attn_y.data(), sub_out.data(), qx_tmp.data());
+                if (!sk_mv_gpu(lr.o_proj, attn_y.data(), sub_out.data())) {
+                    sk_mv_ref(lr.o_proj, attn_y.data(), sub_out.data(), qx_tmp.data());
+                }
                 t_full_proj_ms += ms_since(tfp);
             } else {
                 auto tgp = Clock::now();
-                sk_mv_q8_ref(lr.in_proj_qkv, qx_rot.data(), qkv.data());
-                sk_mv_q8_ref(lr.in_proj_z, qx_rot.data(), zv.data());
+                if (!sk_mv_gpu2(lr.in_proj_qkv, lr.in_proj_z, x_rot.data(), qkv.data(), zv.data())) {
+                    sk_mv_q8_ref(lr.in_proj_qkv, qx_rot.data(), qkv.data());
+                    sk_mv_q8_ref(lr.in_proj_z, qx_rot.data(), zv.data());
+                }
                 bf16_matvec(lr.in_proj_a, c.gdn_vh, c.D, x.data(), av.data());
                 bf16_matvec(lr.in_proj_b, c.gdn_vh, c.D, x.data(), bv.data());
                 auto tgc = Clock::now();
@@ -603,7 +662,9 @@ int main(int argc, char** argv) {
                               lr.norm_w, gdn_st[il], gdn_y.data());
                 t_gdn_core_ms += ms_since(tgc);
                 fwht128_inplace(gdn_y.data(), c.gdn_vdim());  // out_proj is stored in the FWHT-128 domain on K
-                sk_mv_ref(lr.out_proj, gdn_y.data(), sub_out.data(), qx_tmp.data());
+                if (!sk_mv_gpu(lr.out_proj, gdn_y.data(), sub_out.data())) {
+                    sk_mv_ref(lr.out_proj, gdn_y.data(), sub_out.data(), qx_tmp.data());
+                }
                 t_gdn_proj_ms += ms_since(tgp);
             }
             q4r::hc_apply(c, alpha.data(), sub_out.data(), h.data());
@@ -667,6 +728,7 @@ int main(int argc, char** argv) {
             }
 
             // Compute shared_expert NOW while NVMe O_DIRECT fetches routed experts in parallel!
+            // Keep tiny 1 MiB sh_* tensors on CPU (GPU launch round-trip > DRAM time).
             auto tsh = Clock::now();
             sk_mv_q8_ref(lr.sh_gate, qx_rot.data(), shg.data());
             sk_mv_q8_ref(lr.sh_up, qx_rot.data(), shu.data());
