@@ -443,7 +443,7 @@ int main(int argc, char** argv) {
         const char* s = std::getenv("Q4_LRU");
         if (!s) return (size_t) 512;
         long v = std::atol(s);
-        return (size_t) std::max(64L, std::min(v, 1024L));
+        return (size_t) std::max(64L, std::min(v, 2048L));
     }();
     std::vector<uint8_t*> lru_pool;
     std::vector<size_t> lru_free;
