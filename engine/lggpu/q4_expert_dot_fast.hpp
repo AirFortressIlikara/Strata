@@ -526,6 +526,7 @@ inline void hc_sigmoid_mean_fast(float* out, const float* hn, const float* g, in
     int32_t inv_b;
     std::memcpy(&inv_b, &inv_hc, 4);
     const __m128 vinv = (__m128) __lsx_vreplgr2vr_w(inv_b);
+#pragma omp parallel for schedule(static) if (D >= 1024)
     for (int i = 0; i < D; i += 4) {
         __m128 acc = zero;
         for (int s = 0; s < hc; ++s) {

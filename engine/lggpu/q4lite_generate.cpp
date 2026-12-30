@@ -240,12 +240,13 @@ struct HcScratch {
 static void hc_mix_ref(const HcRefs& hr, const q4r::Cfg& c, HcScratch& sc, const float* h_in, float* x_out,
                        float* alpha_out, bool has_inject = true) {
     const int hcD = c.hcD();
+#pragma omp parallel for schedule(static) if (c.hc >= 4 && c.D >= 1024)
     for (int s = 0; s < c.hc; ++s) {
         q4r::rmsnorm_1pw(sc.hn.data() + (size_t) s * c.D, h_in + (size_t) s * c.D, hr.norm_w + (size_t) s * c.D, c.D,
                          c.eps);
+        std::memcpy(sc.rot.data() + (size_t) s * c.D, sc.hn.data() + (size_t) s * c.D, (size_t) c.D * 4);
+        fwht128_inplace(sc.rot.data() + (size_t) s * c.D, c.D);
     }
-    std::memcpy(sc.rot.data(), sc.hn.data(), (size_t) hcD * 4);
-    fwht128_inplace(sc.rot.data(), hcD);
     q4f::quantize_q8_1_g64_fast(sc.rot.data(), sc.q_rot.data(), (size_t) hcD);
 
     sk_mv_q8_ref(hr.down, sc.q_rot.data(), sc.mid.data());
