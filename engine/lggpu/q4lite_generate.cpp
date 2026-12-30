@@ -702,21 +702,15 @@ int main(int argc, char** argv) {
                 const auto* sxd = reinterpret_cast<const uint16_t*>(slab);
                 const size_t e_gu_rb = (size_t) (c.D / 256) * (size_t) q4::sk_bytes((int) ee.gu_code_id);
                 const size_t e_dn_rb = (size_t) (c.I_moe / 256) * (size_t) q4::sk_bytes((int) ee.dn_code_id);
-#pragma omp parallel for schedule(static)
-                for (int r = 0; r < 2 * c.I_moe; ++r) {
-                    gu[r] = q4f::dot_expert_row_q8((int) ee.gu_code_id, w_gu + (size_t) r * e_gu_rb, c.D,
-                                                   qx_rot.data(), e8p_tab);
-                }
+                q4f::mv_expert_q8_fast((int) ee.gu_code_id, w_gu, e_gu_rb, 2 * c.I_moe, c.D,
+                                       qx_rot.data(), e8p_tab, gu.data());
                 for (int i = 0; i < c.I_moe; ++i) {
                     act[i] = q4r::siluf(gu[i]) * gu[c.I_moe + i] * sq::fp16_to_fp32(sxd[i]);
                 }
                 fwht128_inplace(act.data(), c.I_moe);
                 q4f::quantize_q8_1_g64_fast(act.data(), q_act.data(), (size_t) c.I_moe);
-#pragma omp parallel for schedule(static)
-                for (int r = 0; r < c.D; ++r) {
-                    ye[r] = q4f::dot_expert_row_q8((int) ee.dn_code_id, w_dn + (size_t) r * e_dn_rb, c.I_moe,
-                                                   q_act.data(), e8p_tab);
-                }
+                q4f::mv_expert_q8_fast((int) ee.dn_code_id, w_dn, e_dn_rb, c.D, c.I_moe,
+                                       q_act.data(), e8p_tab, ye.data());
                 lggpu_axpy_f32(moe_acc.data(), ye.data(), exp_ws[k], c.D);
                 t_exp_ms += ms_since(tex);
             }

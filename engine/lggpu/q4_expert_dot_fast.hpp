@@ -719,4 +719,214 @@ inline void argmax_s8k_q8_fast(const uint8_t* w, size_t rb, int V, int cols,
     *out_logit = best_logit;
 }
 
+// Fast S1.5 ternary matrix-vector (code=1, 64.1% of Compact.strata experts; 1-row sequential stream).
+inline void mv_s15_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
+                           const sk::BlockQ8_1_G64* qx, float* y) {
+    const int n_sb = cols / 256;
+    const size_t sbb = (size_t) strata::q4lite::sk_bytes(1);
+    const auto& lut15 = s15_lut();
+#pragma omp parallel for schedule(static) if (rows >= 64)
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* row = w + (size_t) r * rb;
+        float sumf = 0.0f;
+        for (int sb = 0; sb < n_sb; ++sb) {
+            const uint8_t* blk = row + (size_t) sb * sbb;
+            const float d0 = sq::fp16_to_fp32((uint16_t) (blk[0] | (blk[1] << 8))) * (1.0f / 255.0f);
+            const uint8_t* pl = blk + 6;
+            const sk::BlockQ8_1_G64* xg = qx + (size_t) sb * 4;
+            uint64_t q64[33];
+            int o = 0;
+            for (int bi = 0; bi < 48; bi += 8) {
+                const uint64_t w0 = lut15.w[pl[bi + 0]];
+                const uint64_t w1 = lut15.w[pl[bi + 1]];
+                const uint64_t w2 = lut15.w[pl[bi + 2]];
+                const uint64_t w3 = lut15.w[pl[bi + 3]];
+                const uint64_t w4 = lut15.w[pl[bi + 4]];
+                const uint64_t w5 = lut15.w[pl[bi + 5]];
+                const uint64_t w6 = lut15.w[pl[bi + 6]];
+                const uint64_t w7 = lut15.w[pl[bi + 7]];
+                q64[o + 0] = w0 | (w1 << 40);
+                q64[o + 1] = (w1 >> 24) | (w2 << 16) | (w3 << 56);
+                q64[o + 2] = (w3 >> 8) | (w4 << 32);
+                q64[o + 3] = (w4 >> 32) | (w5 << 8) | (w6 << 48);
+                q64[o + 4] = (w6 >> 16) | (w7 << 24);
+                o += 5;
+            }
+            const uint64_t w0 = lut15.w[pl[48]], w1 = lut15.w[pl[49]], w2 = lut15.w[pl[50]], w3 = lut15.w[pl[51]];
+            q64[30] = w0 | (w1 << 40);
+            q64[31] = (w1 >> 24) | (w2 << 16) | (w3 << 56);
+            q64[32] = (w3 >> 8);
+            const int8_t* q = reinterpret_cast<const int8_t*>(q64);
+            for (int g = 0; g < 4; ++g) {
+                sumf += (d0 * (float) blk[2 + g] * xg[g].d) * (float) dot64_i8_small(q + g * 64, xg[g].qs);
+            }
+        }
+        y[r] = sumf;
+    }
+}
+
+// Fast S2_E8P matrix-vector (code=7, 25.2% of Compact.strata experts; hoisted LSX constants, 1-row stream).
+inline void mv_s2e8p_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
+                             const sk::BlockQ8_1_G64* qx, const uint8_t* e8p_tab, float* y) {
+    const int n_sb = cols / 256;
+    const size_t sbb = (size_t) strata::q4lite::sk_bytes(7);
+#if defined(__loongarch_sx)
+    static const uint8_t k_e8_idx[16] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1};
+    static const uint8_t k_e8_bm[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const __m128i e8_idx = __lsx_vld(k_e8_idx, 0);
+    const __m128i e8_bm = __lsx_vld(k_e8_bm, 0);
+#pragma omp parallel for schedule(static) if (rows >= 64)
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* row = w + (size_t) r * rb;
+        float sumf = 0.0f;
+        for (int sb = 0; sb < n_sb; ++sb) {
+            const uint8_t* blk = row + (size_t) sb * sbb;
+            const float d0 = sq::fp16_to_fp32((uint16_t) (blk[0] | (blk[1] << 8))) * (1.0f / 255.0f);
+            const uint8_t* pl = blk + 6;
+            const sk::BlockQ8_1_G64* xg = qx + (size_t) sb * 4;
+            for (int g = 0; g < 4; ++g) {
+                const uint8_t* gp = pl + g * 16;
+                __m128i acc = __lsx_vreplgr2vr_w(0);
+                for (int k = 0; k < 4; ++k) {
+                    const uint8_t* p = gp + k * 4;
+                    const __m128i m0 = __lsx_vldrepl_d(e8p_tab + (size_t) p[0] * 8, 0);
+                    const __m128i m1 = __lsx_vldrepl_d(e8p_tab + (size_t) p[2] * 8, 0);
+                    const __m128i mag = __lsx_vilvl_d(m1, m0);
+                    const int16_t sg2 = (int16_t) ((uint16_t) p[1] | ((uint16_t) p[3] << 8));
+                    const __m128i sv = __lsx_vreplgr2vr_h(sg2);
+                    const __m128i sm = __lsx_vseq_b(__lsx_vand_v(__lsx_vshuf_b(sv, sv, e8_idx), e8_bm), e8_bm);
+                    const __m128i q16 = __lsx_vsub_b(__lsx_vxor_v(mag, sm), sm);
+                    acc = dot16_i8_small_acc(acc, q16, __lsx_vld(xg[g].qs + k * 16, 0));
+                }
+                sumf += (d0 * (float) blk[2 + g] * xg[g].d) * (float) hsum_i32(acc);
+            }
+        }
+        y[r] = sumf;
+    }
+#else
+#pragma omp parallel for schedule(static) if (rows >= 64)
+    for (int r = 0; r < rows; ++r) {
+        y[r] = dot_expert_row_q8(7, w + (size_t) r * rb, cols, qx, e8p_tab);
+    }
+#endif
+}
+
+// Fast S3_K matrix-vector (code=3; hoisted LSX constants, 1-row stream).
+inline void mv_s3k_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
+                           const sk::BlockQ8_1_G64* qx, float* y) {
+    const int n_sb = cols / 256;
+    const size_t sbb = (size_t) strata::q4lite::sk_bytes(3);
+#if defined(__loongarch_sx)
+    static const uint8_t k_q0[16] = {0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3};
+    static const uint8_t k_q1[16] = {4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7};
+    static const uint8_t k_q2[16] = {8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11};
+    static const uint8_t k_q3[16] = {12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15};
+    static const uint8_t k_sh[16] = {0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6};
+    static const uint8_t k_i0[16] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1};
+    static const uint8_t k_i1[16] = {2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3};
+    static const uint8_t k_i2[16] = {4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5};
+    static const uint8_t k_i3[16] = {6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7};
+    static const uint8_t k_bm[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const __m128i m2 = __lsx_vreplgr2vr_b(0x03);
+    const __m128i bv = __lsx_vreplgr2vr_b(4);
+    const __m128i sh = __lsx_vld(k_sh, 0);
+    const __m128i q0 = __lsx_vld(k_q0, 0), q1 = __lsx_vld(k_q1, 0), q2 = __lsx_vld(k_q2, 0), q3 = __lsx_vld(k_q3, 0);
+    const __m128i i0 = __lsx_vld(k_i0, 0), i1 = __lsx_vld(k_i1, 0), i2 = __lsx_vld(k_i2, 0), i3 = __lsx_vld(k_i3, 0);
+    const __m128i bm = __lsx_vld(k_bm, 0);
+#pragma omp parallel for schedule(static) if (rows >= 64)
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* row = w + (size_t) r * rb;
+        float sumf = 0.0f;
+        for (int sb = 0; sb < n_sb; ++sb) {
+            const uint8_t* blk = row + (size_t) sb * sbb;
+            const float d0 = sq::fp16_to_fp32((uint16_t) (blk[0] | (blk[1] << 8))) * (1.0f / 255.0f);
+            const uint8_t* pl = blk + 6;
+            const sk::BlockQ8_1_G64* xg = qx + (size_t) sb * 4;
+            for (int g = 0; g < 4; ++g) {
+                const __m128i v = __lsx_vld(pl + g * 16, 0);
+                const __m128i hv = __lsx_vldrepl_d(pl + 64 + g * 8, 0);
+                const __m128i u0 = __lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(v, v, q0), sh), m2);
+                const __m128i u1 = __lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(v, v, q1), sh), m2);
+                const __m128i u2 = __lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(v, v, q2), sh), m2);
+                const __m128i u3 = __lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(v, v, q3), sh), m2);
+                const __m128i f0 = __lsx_vand_v(__lsx_vseq_b(__lsx_vand_v(__lsx_vshuf_b(hv, hv, i0), bm), bm), bv);
+                const __m128i f1 = __lsx_vand_v(__lsx_vseq_b(__lsx_vand_v(__lsx_vshuf_b(hv, hv, i1), bm), bm), bv);
+                const __m128i f2 = __lsx_vand_v(__lsx_vseq_b(__lsx_vand_v(__lsx_vshuf_b(hv, hv, i2), bm), bm), bv);
+                const __m128i f3 = __lsx_vand_v(__lsx_vseq_b(__lsx_vand_v(__lsx_vshuf_b(hv, hv, i3), bm), bm), bv);
+                const int32_t dot_u = lsx_dot4_small(__lsx_vor_v(u0, f0), __lsx_vor_v(u1, f1),
+                                                     __lsx_vor_v(u2, f2), __lsx_vor_v(u3, f3), xg[g].qs);
+                sumf += (d0 * (float) blk[2 + g]) * ((float) dot_u * xg[g].d - 3.5f * xg[g].s);
+            }
+        }
+        y[r] = sumf;
+    }
+#else
+#pragma omp parallel for schedule(static) if (rows >= 64)
+    for (int r = 0; r < rows; ++r) {
+        y[r] = dot_expert_row_q8(3, w + (size_t) r * rb, cols, qx, nullptr);
+    }
+#endif
+}
+
+// Fast S4_K matrix-vector (code=4; hoisted LSX constants, 1-row stream).
+inline void mv_s4k_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
+                           const sk::BlockQ8_1_G64* qx, float* y) {
+    const int n_sb = cols / 256;
+    const size_t sbb = (size_t) strata::q4lite::sk_bytes(4);
+#if defined(__loongarch_sx)
+    static const uint8_t k_lo[16] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7};
+    static const uint8_t k_hi[16] = {8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15};
+    static const uint8_t k_b4[16] = {0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4};
+    const __m128i m4 = __lsx_vreplgr2vr_b(0x0F);
+    const __m128i sl = __lsx_vld(k_lo, 0);
+    const __m128i sh = __lsx_vld(k_hi, 0);
+    const __m128i b4 = __lsx_vld(k_b4, 0);
+#pragma omp parallel for schedule(static) if (rows >= 64)
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* row = w + (size_t) r * rb;
+        float sumf = 0.0f;
+        for (int sb = 0; sb < n_sb; ++sb) {
+            const uint8_t* blk = row + (size_t) sb * sbb;
+            const float d0 = sq::fp16_to_fp32((uint16_t) (blk[0] | (blk[1] << 8))) * (1.0f / 255.0f);
+            const uint8_t* pl = blk + 6;
+            const sk::BlockQ8_1_G64* xg = qx + (size_t) sb * 4;
+            for (int g = 0; g < 4; ++g) {
+                const __m128i lo0 = __lsx_vld(pl + g * 32, 0);
+                const __m128i lo1 = __lsx_vld(pl + g * 32, 16);
+                const __m128i u0 = __lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(lo0, lo0, sl), b4), m4);
+                const __m128i u1 = __lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(lo0, lo0, sh), b4), m4);
+                const __m128i u2 = __lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(lo1, lo1, sl), b4), m4);
+                const __m128i u3 = __lsx_vand_v(__lsx_vsrl_b(__lsx_vshuf_b(lo1, lo1, sh), b4), m4);
+                const int32_t dot_u = lsx_dot4_small(u0, u1, u2, u3, xg[g].qs);
+                sumf += (d0 * (float) blk[2 + g]) * ((float) dot_u * xg[g].d - 7.5f * xg[g].s);
+            }
+        }
+        y[r] = sumf;
+    }
+#else
+#pragma omp parallel for schedule(static) if (rows >= 64)
+    for (int r = 0; r < rows; ++r) {
+        y[r] = dot_expert_row_q8(4, w + (size_t) r * rb, cols, qx, nullptr);
+    }
+#endif
+}
+
+inline void mv_expert_q8_fast(int code, const uint8_t* w, size_t rb, int rows, int cols,
+                              const sk::BlockQ8_1_G64* qx, const uint8_t* e8p_tab, float* y) {
+    switch (code) {
+        case 1: mv_s15_q8_fast(w, rb, rows, cols, qx, y); return;
+        case 3: mv_s3k_q8_fast(w, rb, rows, cols, qx, y); return;
+        case 4: mv_s4k_q8_fast(w, rb, rows, cols, qx, y); return;
+        case 6: mv_s6k_q8_fast(w, rb, rows, cols, qx, y); return;
+        case 7: mv_s2e8p_q8_fast(w, rb, rows, cols, qx, e8p_tab, y); return;
+        case 8: mv_s8k_q8_fast(w, rb, rows, cols, qx, y); return;
+        default:
+#pragma omp parallel for schedule(static) if (rows >= 64)
+            for (int r = 0; r < rows; ++r) {
+                y[r] = dot_expert_row_q8(code, w + (size_t) r * rb, cols, qx, e8p_tab);
+            }
+            return;
+    }
+}
+
 }  // namespace strata::lggpu::q4fast
