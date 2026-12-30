@@ -71,7 +71,8 @@ Long-context repeated prompt syntax: `repeat:256:760,6511,314,9338,369,11751,13,
   - **`235.4–235.7 ms/tok` (`4.24–4.25 tok/s`)** end-to-end (`io_wait ~7–8 ms`); compute-only **`218–220 ms/tok` (`4.54 tok/s`)**.
   - Per-stage breakdown: `gdn_proj` **`63.4 ms`** (`gdn_core 5.9–6.4 ms`), `exp` **`48.9–52.8 ms`**, `lm_head` **`34.1–34.6 ms`** (`15.2 GB/s`), `hc1+hc2` **`32.3–32.7 ms`**, `full_proj` **`19.9–20.1 ms`**, `sh` **`11.6–12.0 ms`**, `rtr` **`4.5 ms`**, `ple` **`2.0 ms`**.
   - Previous CPU-only baseline (`Q4_LRU=1024 Q4_IOD=2`): `298.6–323.2 ms/tok` (`3.09–3.35 tok/s`).
-- Real 40L `ctx=256` end-to-end: `prefill 224` **`300.9 ms`**, `gen 6` **`310.0 ms` (`3.23 tok/s`)**.
+- Real 40L `ctx=256` end-to-end (`Q4_LRU=1536 Q4_IOD=4`): `prefill 254` **`192.3 ms`**, decode **`223.1–224.7 ms/tok` (`4.45–4.48 tok/s`, `full_proj=21.5 ms`, `io_wait=0.0 ms`, `hit=315–316/320`)** (vs old `310.0 ms/tok` / `3.23 tok/s`, **`+38.9%`**).
+- Real 40L `ctx=512` end-to-end (`Q4_LRU=1536 Q4_IOD=4`, 8-chunk `full_attn_step`): `prefill 510` **`188.8 ms`**, decode **`221.7–224.8 ms/tok` (`4.45–4.51 tok/s`, `exp=47.8 ms`, `full_proj=21.8 ms`, `io_wait=0.0 ms`, `hit=318–319/320`)**.
 - `full_attn_step` 10-layer scaling (`bench_longctx_fp16`):
   - `ctx=4096`: `f32` **`26.57 ms`** (`160 MiB`, vs `299.75 ms` baseline), `fp16` **`42.21 ms`** (`80 MiB`, `cos=1.0000000`).
   - `ctx=8192`: `f32` **`52.16 ms`** (`320 MiB`, vs `564.21 ms` baseline), `fp16` **`83.77 ms`** (`160 MiB`, `cos=1.0000000`).

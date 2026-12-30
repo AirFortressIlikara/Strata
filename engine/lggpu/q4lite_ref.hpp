@@ -362,7 +362,7 @@ inline void full_attn_step(const Cfg& c, int pos, const float* q_raw, const floa
 
     const float scale = 1.0f / std::sqrt((float) hd);
     const int len = pos + 1;
-    const int n_chunks = (len >= 256) ? 4 : 1;
+    const int n_chunks = (len >= 512) ? 8 : ((len >= 256) ? 4 : 1);
     const int max_g = 16;  // supports up to GQA group=16
     if (st.ch_o.size() < (size_t) n_chunks * group * hd) st.ch_o.resize((size_t) n_chunks * group * hd);
     if (st.ch_s.size() < (size_t) len * group) st.ch_s.resize((size_t) len * group);
@@ -424,8 +424,8 @@ inline void full_attn_step(const Cfg& c, int pos, const float* q_raw, const floa
         const int h0 = kh * group;
 
         // Per-chunk 2-pass GQA-fused accumulators: [n_chunks][group] (reuses AttnState scratch).
-        float ch_m[4][16];
-        float ch_l[4][16];
+        float ch_m[8][16];
+        float ch_l[8][16];
         std::fill(st.ch_o.data(), st.ch_o.data() + (size_t) n_chunks * group * hd, 0.0f);
         for (int ci = 0; ci < n_chunks; ++ci) {
             for (int g = 0; g < group && g < max_g; ++g) {
