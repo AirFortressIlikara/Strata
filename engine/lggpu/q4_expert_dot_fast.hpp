@@ -21,6 +21,7 @@ namespace sq = strata::quant;
 struct S15Lut {
     int8_t t[256][5];
     uint64_t w[256];
+    uint64_t sh[8][256];
     S15Lut() {
         static constexpr int p3[5] = {1, 3, 9, 27, 81};
         for (int b = 0; b < 256; ++b) {
@@ -31,6 +32,9 @@ struct S15Lut {
                 packed |= (uint64_t) (uint8_t) v << (j * 8);
             }
             w[b] = packed;
+            for (int s = 0; s < 8; ++s) {
+                sh[s][b] = (s == 0) ? packed : (packed << (s * 8));
+            }
         }
     }
 };
@@ -777,13 +781,12 @@ inline void mv_s15_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
     };
     auto unpack8 = [&](const uint8_t* p, uint64_t& r0, uint64_t& r1, uint64_t& r2,
                        uint64_t& r3, uint64_t& r4) {
-        const uint64_t w0 = lut15.w[p[0]], w1 = lut15.w[p[1]], w2 = lut15.w[p[2]], w3 = lut15.w[p[3]];
-        const uint64_t w4 = lut15.w[p[4]], w5 = lut15.w[p[5]], w6 = lut15.w[p[6]], w7 = lut15.w[p[7]];
-        r0 = w0 | (w1 << 40);
-        r1 = (w1 >> 24) | (w2 << 16) | (w3 << 56);
-        r2 = (w3 >> 8) | (w4 << 32);
-        r3 = (w4 >> 32) | (w5 << 8) | (w6 << 48);
-        r4 = (w6 >> 16) | (w7 << 24);
+        const uint64_t w1 = lut15.w[p[1]], w3 = lut15.w[p[3]], w4 = lut15.w[p[4]], w6 = lut15.w[p[6]];
+        r0 = lut15.sh[0][p[0]] | lut15.sh[5][p[1]];
+        r1 = (w1 >> 24) | lut15.sh[2][p[2]] | lut15.sh[7][p[3]];
+        r2 = (w3 >> 8) | lut15.sh[4][p[4]];
+        r3 = (w4 >> 32) | lut15.sh[1][p[5]] | lut15.sh[6][p[6]];
+        r4 = (w6 >> 16) | lut15.sh[3][p[7]];
     };
 #pragma omp parallel for schedule(static) if (rows >= 64)
     for (int r = 0; r < rows; ++r) {
@@ -823,9 +826,10 @@ inline void mv_s15_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
             acc3 = dot16_i8_h_acc(acc3, pack_v16(b1, b2), __lsx_vld(xg[3].qs, 16));
             acc3 = dot16_i8_h_acc(acc3, pack_v16(b3, b4), __lsx_vld(xg[3].qs, 32));
 
-            const uint64_t w0 = lut15.w[pl[48]], w1 = lut15.w[pl[49]], w2 = lut15.w[pl[50]], w3 = lut15.w[pl[51]];
+            const uint64_t w1 = lut15.w[pl[49]], w3 = lut15.w[pl[51]];
             acc3 = dot16_i8_h_acc(
-                acc3, pack_v16(w0 | (w1 << 40), (w1 >> 24) | (w2 << 16) | (w3 << 56)),
+                acc3, pack_v16(lut15.sh[0][pl[48]] | lut15.sh[5][pl[49]],
+                               (w1 >> 24) | lut15.sh[2][pl[50]] | lut15.sh[7][pl[51]]),
                 __lsx_vld(xg[3].qs, 48));
 
             sumf += (d0 * (float) blk[2] * xg[0].d) * (float) hsum_i16(acc0);
