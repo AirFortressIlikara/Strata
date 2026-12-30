@@ -59,6 +59,7 @@ Long-context repeated prompt syntax: `repeat:256:760,6511,314,9338,369,11751,13,
 | `Q4_GPU_S8K` | `1` | Offload `S8_K` projections (`out_proj`, `q/k/v/o_proj`) to LG200 `lggpu_gemv_s8k` (`=0` disables; tiny `1 MiB` `sh_*` stay on CPU) |
 | `Q4_KV_FP16` | `0` | Store full-attention KV cache in FP16 (`20 KiB/tok` vs `40 KiB/tok`, `cos=1.0000000`) |
 | `Q4_PREFILL_B` | `0` | Chunked batched prefill size (`32..1024`; `1024` recommended for long context — uses `lggpu_gemm_w8a8` for dense `S6_K`/`S8_K`, async `IoPool` sliding-window prefetch + grouped `by_e` MoE, and tiled causal `full_attn_batch`) |
+| `Q4_ATTN_GPU` | `1` | Use LG200 GPU Flash-style W8A8 MMA causal attention inside `full_attn_batch` (`NB=512`, `=0` uses CPU online softmax) |
 | `Q4_EXP_GPU_MIN_M` | `0` | Offload grouped MoE experts with `>= M` tokens in a prefill chunk to LG200 GPU `lggpu_gemm_w8a8` (`32` recommended at `B=512..1024`) |
 | `Q4_REP_PEN` | `1.0` | Repetition penalty over last 64 tokens (`1.0` = exact greedy) |
 | `Q4_STREAM` | `0` | Emit `TOK <id> <ms>` immediately with `fflush` and stop on EOS/`<\|im_end\|>`/`<\|endoftext\|>` |
@@ -79,7 +80,8 @@ Long-context repeated prompt syntax: `repeat:256:760,6511,314,9338,369,11751,13,
   - `ctx=256` (`B=256`, CPU MoE): **`14.29 s` (`56.05 ms/tok`**, vs ~55 s seq, **`3.85×`**; `io=59.3 ms / 2693.2 MiB`, `attn=245.4 ms` vs `937.4 ms` per-token).
   - `ctx=512` (`B=512`, `EXP_GPU=32`): **`18.93 s` (`37.05 ms/tok`**, vs ~100 s seq, **`5.3×`**; `exp=7314.1 ms` vs `15890.1 ms` CPU MoE, **`2.17×`**).
   - `ctx=1024` (`B=1024`, `EXP_GPU=32`): **`34.12 s` (`33.35 ms/tok`**, vs ~200 s seq, **`5.9×`**; `dense=13652.3 ms`, `exp=10046.6 ms` [`gpu=1586/3244`], `gdn=3822.5 ms`, `attn=3384.8 ms`, `ple=2024.2 ms`, `io=106.4 ms / 2794.3 MiB`).
-  - `ctx=2048` (`B=1024`, `EXP_GPU=32`): **`69.47 s`** (`32.24 s + 37.23 s`, `31.48–36.39 ms/tok`, vs ~400 s seq, **`5.76×`**; `gen 1..3` decode **`262.0–278.0 ms/tok`**).
+  - `ctx=2048` (`B=1024`, `EXP_GPU=32`, CPU `attn`): **`69.47 s`** (`32.24 s + 37.23 s`, `31.48–36.39 ms/tok`, vs ~400 s seq, **`5.76×`**; `attn=3776.7 + 8269.4 ms`).
+  - `ctx=2048` (`B=1024`, `EXP_GPU=32`, **`ATTN_GPU=1`**): **`61.42 s`** (`30.48 s + 30.94 s`, **`29.77–30.24 ms/tok`**, vs ~400 s seq, **`6.51×`**; **`attn=773.5 + 1595.8 ms`**, **`4.88–5.18×`** vs CPU `full_attn_batch`; `gen 1..3` decode `266.7–306.6 ms/tok`; exact same `760, 6511, 314, 9338`).
 - `full_attn_step` 10-layer scaling (`bench_16k`, 8-chunk OpenMP + pure-integer `lsx_f16_to_f32`):
   - `ctx=512`: `f32` **`2.53 ms`** (`20 MiB`), `fp16` **`3.09 ms`** (`10 MiB`, vs `3.55 ms`).
   - `ctx=1024`: `f32` **`4.30 ms`** (`40 MiB`), `fp16` **`5.34 ms`** (`20 MiB`, vs `6.06 ms`).

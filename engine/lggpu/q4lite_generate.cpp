@@ -664,6 +664,10 @@ int main(int argc, char** argv) {
             if (!s) return 0;  // 0 = disabled unless set
             return std::max(0, std::atoi(s));
         }();
+        const bool attn_gpu = [] {
+            const char* s = std::getenv("Q4_ATTN_GPU");
+            return !s || std::atoi(s) != 0;
+        }();
         std::vector<float> gu_e((size_t) kExpTile * 2 * c.I_moe);
         std::vector<float> act_e((size_t) kExpTile * c.I_moe);
         std::vector<float> ye_e((size_t) kExpTile * c.D);
@@ -778,7 +782,7 @@ int main(int argc, char** argv) {
                     td += ms_since(t0);
                     auto ta0 = Clock::now();
                     q4p::full_attn_batch(c, start_step, B, Q_b.data(), K_b.data(), V_b.data(),
-                                         lr.q_norm, lr.k_norm, attn_st[il], AttnY_b.data(), aq_b, ag_b);
+                                         lr.q_norm, lr.k_norm, attn_st[il], AttnY_b.data(), aq_b, ag_b, attn_gpu);
 #pragma omp parallel for schedule(static)
                     for (int t = 0; t < B; ++t) {
                         fwht128_inplace(AttnY_b.data() + (size_t) t * c.q_dim(), c.q_dim());

@@ -617,10 +617,13 @@ inline bool exp_gpu_mm(int code, const uint8_t* w, size_t rb, int rows, int cols
 
 // Chunked causal batched Full Attention: loads each K[p]/V[p] ONCE per tile of QT=16 queries
 // (and across all GQA sibling heads), cutting prefix KV DRAM traffic by ~128x vs per-token decode.
+// When use_gpu=true (and hd%64==0, B>=64), uses LG200 W8A8 MMA (lggpu_gemm_w8a8_prequant_a / _ex)
+// with online softmax over KV blocks of NB=512 (~10x faster at ctx=16384).
 inline void full_attn_batch(const q4r::Cfg& c, int pos0, int B,
                             const float* Q_raw_b, const float* K_raw_b, const float* V_raw_b,
                             const float* q_norm, const float* k_norm, q4r::AttnState& st,
-                            float* Y_out_b, std::vector<float>& q_buf, std::vector<float>& gate_buf) {
+                            float* Y_out_b, std::vector<float>& q_buf, std::vector<float>& gate_buf,
+                            bool use_gpu = false) {
     const int hd = c.head_dim;
     const int group = c.n_head / c.n_kv;
     const int qdim = c.q_dim();
@@ -668,7 +671,242 @@ inline void full_attn_batch(const q4r::Cfg& c, int pos0, int B,
         }
     }
 
-    // 2. Parallel tiled causal attention with online softmax (prefix KV reused across QT queries & GQA heads).
+    // 2. GPU Flash-style W8A8 MMA causal attention (pre-quantized Q, KV block size NB=512).
+    if (use_gpu && B >= 64 && (hd % 64) == 0 && (group >= 1)) {
+        const float scale = 1.0f / std::sqrt((float) hd);
+        auto fast_expf = [](float x) noexcept -> float {
+            if (x < -87.0f) return 0.0f;
+            if (x > 88.0f) x = 88.0f;
+            const float t = x * 1.44269504f;
+            const int ki = (int) std::lrintf(t);
+            const float kf = (float) ki;
+            const float r = (x - kf * 0.69314575f) - kf * 1.4286068e-6f;
+            float p = 0.0083333338f;
+            p = p * r + 0.041666668f;
+            p = p * r + 0.16666667f;
+            p = p * r + 0.5f;
+            p = p * r + 1.0f;
+            p = p * r + 1.0f;
+            const uint32_t bits = (uint32_t) (ki + 127) << 23;
+            float pow2;
+            std::memcpy(&pow2, &bits, 4);
+            return p * pow2;
+        };
+        auto quant_row_i8 = [](const float* src, int8_t* dst, int n) -> float {
+            float amax = 0.0f;
+#if defined(__loongarch_sx)
+            const __m128i absm = __lsx_vreplgr2vr_w(0x7fffffff);
+            __m128 vm = (__m128) __lsx_vreplgr2vr_w(0);
+            int j = 0;
+            for (; j + 4 <= n; j += 4) {
+                vm = __lsx_vfmax_s(vm, (__m128) __lsx_vand_v(__lsx_vld(src + j, 0), absm));
+            }
+            float tmp4[4];
+            __lsx_vst((__m128i) vm, tmp4, 0);
+            amax = std::max(std::max(tmp4[0], tmp4[1]), std::max(tmp4[2], tmp4[3]));
+            for (; j < n; ++j) amax = std::max(amax, std::fabs(src[j]));
+#else
+            for (int j = 0; j < n; ++j) amax = std::max(amax, std::fabs(src[j]));
+#endif
+            const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+#if defined(__loongarch_sx)
+            int32_t inv_b;
+            std::memcpy(&inv_b, &inv, 4);
+            const __m128 vinv = (__m128) __lsx_vreplgr2vr_w(inv_b);
+            const __m128i cmin = __lsx_vreplgr2vr_w(-127);
+            const __m128i cmax = __lsx_vreplgr2vr_w(127);
+            j = 0;
+            for (; j + 16 <= n; j += 16) {
+                const __m128i q0 = __lsx_vmin_w(__lsx_vmax_w(__lsx_vftint_w_s(__lsx_vfmul_s((__m128) __lsx_vld(src + j + 0, 0), vinv)), cmin), cmax);
+                const __m128i q1 = __lsx_vmin_w(__lsx_vmax_w(__lsx_vftint_w_s(__lsx_vfmul_s((__m128) __lsx_vld(src + j + 4, 0), vinv)), cmin), cmax);
+                const __m128i q2 = __lsx_vmin_w(__lsx_vmax_w(__lsx_vftint_w_s(__lsx_vfmul_s((__m128) __lsx_vld(src + j + 8, 0), vinv)), cmin), cmax);
+                const __m128i q3 = __lsx_vmin_w(__lsx_vmax_w(__lsx_vftint_w_s(__lsx_vfmul_s((__m128) __lsx_vld(src + j + 12, 0), vinv)), cmin), cmax);
+                __lsx_vst(__lsx_vpickev_b(__lsx_vpickev_h(q3, q2), __lsx_vpickev_h(q1, q0)), dst + j, 0);
+            }
+            for (; j < n; ++j) {
+                dst[j] = (int8_t) std::max(-127L, std::min(127L, std::lrintf(src[j] * inv)));
+            }
+#else
+            for (int j = 0; j < n; ++j) {
+                dst[j] = (int8_t) std::max(-127L, std::min(127L, std::lrintf(src[j] * inv)));
+            }
+#endif
+            return d;
+        };
+
+        constexpr int kNB = 512;
+        constexpr int kBM = 128;  // 128 * 8 = 1024 query rows per tile (S_blk = 2 MiB)
+        const int M_tot = B * group;
+        const int M_pad = ((M_tot + 63) / 64) * 64;
+        const int total_k = pos0 + B;
+
+        static std::vector<int8_t> q_i8, k_i8, vt_i8;
+        static std::vector<float> q_sc, k_sc, vt_sc, o_acc, o_blk, s_blk, p_blk, m_acc, l_acc, v_tmp;
+        q_i8.resize((size_t) M_pad * hd);
+        q_sc.assign((size_t) M_pad, 0.0f);
+        o_acc.resize((size_t) M_tot * hd);
+        m_acc.resize((size_t) M_tot);
+        l_acc.resize((size_t) M_tot);
+        k_i8.resize((size_t) kNB * hd);
+        k_sc.resize((size_t) kNB);
+        vt_i8.resize((size_t) hd * kNB);
+        vt_sc.resize((size_t) hd);
+        v_tmp.resize((size_t) hd * kNB);
+        const int max_mq = std::min(M_pad, kBM * group);
+        const int max_mq_pad = ((max_mq + 63) / 64) * 64;
+        s_blk.resize((size_t) max_mq_pad * kNB);
+        p_blk.resize((size_t) max_mq_pad * kNB);
+        o_blk.resize((size_t) max_mq_pad * hd);
+
+        bool gpu_ok = true;
+        for (int kh = 0; kh < c.n_kv && gpu_ok; ++kh) {
+            // Quantize Q_grp [B*group, hd] once for this kv_head.
+#pragma omp parallel for schedule(static)
+            for (int t = 0; t < B; ++t) {
+                const float* qb = q_buf.data() + (size_t) t * qdim + (size_t) (kh * group) * hd;
+                for (int g = 0; g < group; ++g) {
+                    const int r = t * group + g;
+                    q_sc[r] = quant_row_i8(qb + (size_t) g * hd, q_i8.data() + (size_t) r * hd, hd);
+                }
+            }
+            if (M_pad > M_tot) {
+                std::memset(q_i8.data() + (size_t) M_tot * hd, 0, (size_t) (M_pad - M_tot) * hd);
+            }
+            std::fill(o_acc.begin(), o_acc.end(), 0.0f);
+            std::fill(m_acc.begin(), m_acc.end(), -1e30f);
+            std::fill(l_acc.begin(), l_acc.end(), 0.0f);
+
+            for (int p0 = 0; p0 < total_k && gpu_ok; p0 += kNB) {
+                const int nb_valid = std::min(kNB, total_k - p0);
+                const int nb_pad = ((nb_valid + 63) / 64) * 64;
+
+                // Quantize K_blk [nb_pad, hd] and transposed V_t [hd, nb_pad] once per KV block.
+#pragma omp parallel for schedule(static)
+                for (int j = 0; j < nb_pad; ++j) {
+                    if (j < nb_valid) {
+                        const int p = p0 + j;
+                        if (st.kv_fp16) {
+                            float kf[512];
+                            const uint16_t* ks = st.k_cache_f16.data() + (size_t) kh * kv_stride + (size_t) p * hd;
+                            for (int d = 0; d < hd; ++d) kf[d] = sq::fp16_to_fp32(ks[d]);
+                            k_sc[j] = quant_row_i8(kf, k_i8.data() + (size_t) j * hd, hd);
+                        } else {
+                            k_sc[j] = quant_row_i8(st.k_cache.data() + (size_t) kh * kv_stride + (size_t) p * hd,
+                                                   k_i8.data() + (size_t) j * hd, hd);
+                        }
+                    } else {
+                        k_sc[j] = 0.0f;
+                        std::memset(k_i8.data() + (size_t) j * hd, 0, (size_t) hd);
+                    }
+                }
+#pragma omp parallel for schedule(static)
+                for (int d = 0; d < hd; ++d) {
+                    float* vd = v_tmp.data() + (size_t) d * nb_pad;
+                    if (st.kv_fp16) {
+                        for (int j = 0; j < nb_valid; ++j) {
+                            vd[j] = sq::fp16_to_fp32(st.v_cache_f16[(size_t) kh * kv_stride + (size_t) (p0 + j) * hd + d]);
+                        }
+                    } else {
+                        for (int j = 0; j < nb_valid; ++j) {
+                            vd[j] = st.v_cache[(size_t) kh * kv_stride + (size_t) (p0 + j) * hd + d];
+                        }
+                    }
+                    for (int j = nb_valid; j < nb_pad; ++j) vd[j] = 0.0f;
+                    vt_sc[d] = quant_row_i8(vd, vt_i8.data() + (size_t) d * nb_pad, nb_pad);
+                }
+
+                // Query tiles [t0 .. t1)
+                for (int t0 = 0; t0 < B && gpu_ok; t0 += kBM) {
+                    const int t1 = std::min(B, t0 + kBM);
+                    // Skip strictly causal-empty tiles (all queries t < t1 satisfy pos0+t < p0).
+                    if (pos0 + t1 - 1 < p0) continue;
+                    const int r0 = t0 * group;
+                    const int mq_valid = (t1 - t0) * group;
+                    const int mq_pad = ((mq_valid + 63) / 64) * 64;
+
+                    // Stage 1: S_blk[mq_pad, nb_pad] = Q_i8[r0.., :] * K_i8^T
+                    if (!lggpu_gemm_w8a8_prequant_a(mq_pad, nb_pad, hd,
+                                                    q_i8.data() + (size_t) r0 * hd, q_sc.data() + r0,
+                                                    k_i8.data(), k_sc.data(),
+                                                    s_blk.data(), nullptr, 0, false)) {
+                        gpu_ok = false;
+                        break;
+                    }
+
+                    // Stage 1.5: Online softmax per query row (causal mask + rescale o_acc/l_acc)
+#pragma omp parallel for schedule(static)
+                    for (int ri = 0; ri < mq_valid; ++ri) {
+                        const int r = r0 + ri;
+                        const int t = r / group;
+                        const int j_end = std::min(nb_valid, pos0 + t - p0 + 1);
+                        float* sr = s_blk.data() + (size_t) ri * nb_pad;
+                        float* pr = p_blk.data() + (size_t) ri * nb_pad;
+                        if (j_end <= 0) {
+                            std::memset(pr, 0, (size_t) nb_pad * 4);
+                            continue;
+                        }
+                        float m_new = m_acc[r];
+                        for (int j = 0; j < j_end; ++j) {
+                            const float scv = sr[j] * scale;
+                            if (scv > m_new) m_new = scv;
+                        }
+                        const float alpha = (m_acc[r] <= -1e29f) ? 0.0f : fast_expf(m_acc[r] - m_new);
+                        float l_new = l_acc[r] * alpha;
+                        for (int j = 0; j < j_end; ++j) {
+                            const float e = fast_expf(sr[j] * scale - m_new);
+                            pr[j] = e;
+                            l_new += e;
+                        }
+                        for (int j = j_end; j < nb_pad; ++j) pr[j] = 0.0f;
+                        m_acc[r] = m_new;
+                        l_acc[r] = l_new;
+                        if (alpha != 1.0f) {
+                            float* oa = o_acc.data() + (size_t) r * hd;
+                            for (int d = 0; d < hd; ++d) oa[d] *= alpha;
+                        }
+                    }
+                    for (int ri = mq_valid; ri < mq_pad; ++ri) {
+                        std::memset(p_blk.data() + (size_t) ri * nb_pad, 0, (size_t) nb_pad * 4);
+                    }
+
+                    // Stage 2: O_blk[mq_pad, hd] = P_blk[mq_pad, nb_pad] * V_t_i8^T (skip_outlier_guard=true)
+                    if (!lggpu_gemm_w8a8_ex(mq_pad, hd, nb_pad,
+                                            p_blk.data(), vt_i8.data(), vt_sc.data(),
+                                            o_blk.data(), nullptr, 0, false, true)) {
+                        gpu_ok = false;
+                        break;
+                    }
+#pragma omp parallel for schedule(static)
+                    for (int ri = 0; ri < mq_valid; ++ri) {
+                        const int r = r0 + ri;
+                        float* oa = o_acc.data() + (size_t) r * hd;
+                        const float* ob = o_blk.data() + (size_t) ri * hd;
+                        for (int d = 0; d < hd; ++d) oa[d] += ob[d];
+                    }
+                }
+            }
+
+            if (gpu_ok) {
+#pragma omp parallel for schedule(static)
+                for (int t = 0; t < B; ++t) {
+                    for (int g = 0; g < group; ++g) {
+                        const int r = t * group + g;
+                        const float inv_l = (l_acc[r] > 0.0f) ? (1.0f / l_acc[r]) : 0.0f;
+                        const float* oa = o_acc.data() + (size_t) r * hd;
+                        const float* gt = gate_buf.data() + (size_t) t * qdim + (size_t) (kh * group + g) * hd;
+                        float* yo = Y_out_b + (size_t) t * qdim + (size_t) (kh * group + g) * hd;
+                        for (int d = 0; d < hd; ++d) {
+                            yo[d] = oa[d] * inv_l * q4r::sigmoidf(gt[d]);
+                        }
+                    }
+                }
+            }
+        }
+        if (gpu_ok) return;
+    }
+
+    // 3. CPU fallback: parallel tiled causal attention with online softmax.
     const float scale = 1.0f / std::sqrt((float) hd);
     constexpr int kQT = 16;
     const int n_qt = (B + kQT - 1) / kQT;
