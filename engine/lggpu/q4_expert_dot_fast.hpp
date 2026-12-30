@@ -505,33 +505,66 @@ inline void quantize_q8_1_g64_fast(const float* x, sk::BlockQ8_1_G64* out, size_
 #endif
 }
 
+// Shared LSX 4-wide minimax expf (~1e-6 rel err).
+#if defined(__loongarch_sx)
+static inline __m128 lsx_fast_exp4(__m128 x) noexcept {
+    const __m128 hi = (__m128) __lsx_vreplgr2vr_w(0x42b00000);
+    const __m128 lo = (__m128) __lsx_vreplgr2vr_w(0xc2ae0000);
+    x = __lsx_vfmin_s(__lsx_vfmax_s(x, lo), hi);
+    const __m128 log2e = (__m128) __lsx_vreplgr2vr_w(0x3fb8aa3b);
+    const __m128 ln2_hi = (__m128) __lsx_vreplgr2vr_w(0x3f317200);
+    const __m128 ln2_lo = (__m128) __lsx_vreplgr2vr_w(0x35bfbe8e);
+    const __m128 c0 = (__m128) __lsx_vreplgr2vr_w(0x3f800000);
+    const __m128 c1 = (__m128) __lsx_vreplgr2vr_w(0x3f000000);
+    const __m128 c2 = (__m128) __lsx_vreplgr2vr_w(0x3e2aaaab);
+    const __m128 c3 = (__m128) __lsx_vreplgr2vr_w(0x3d2aaaab);
+    const __m128 c4 = (__m128) __lsx_vreplgr2vr_w(0x3c088889);
+    const __m128 t = __lsx_vfmul_s(x, log2e);
+    const __m128i ki = __lsx_vftint_w_s(t);
+    const __m128 kf = __lsx_vffint_s_w(ki);
+    const __m128 r = __lsx_vfsub_s(__lsx_vfsub_s(x, __lsx_vfmul_s(kf, ln2_hi)), __lsx_vfmul_s(kf, ln2_lo));
+    __m128 p = __lsx_vfmadd_s(c4, r, c3);
+    p = __lsx_vfmadd_s(p, r, c2);
+    p = __lsx_vfmadd_s(p, r, c1);
+    p = __lsx_vfmadd_s(p, r, c0);
+    p = __lsx_vfmadd_s(p, r, c0);
+    const __m128 pow2 = (__m128) __lsx_vslli_w(__lsx_vadd_w(ki, __lsx_vreplgr2vr_w(127)), 23);
+    return __lsx_vfmul_s(p, pow2);
+}
+#endif
+
+// Fast LSX MoE gate*up*sxd: out[i] = silu(g[i]) * u[i] * fp16_to_f32(sxd[i]).
+inline void moe_silu_mul_fp16_fast(float* out, const float* g, const float* u, const uint16_t* sxd, int n) noexcept {
+#if defined(__loongarch_sx)
+    const __m128 one = (__m128) __lsx_vreplgr2vr_w(0x3f800000);
+    const __m128 zero = (__m128) __lsx_vreplgr2vr_w(0);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const __m128 vg = (__m128) __lsx_vld(g + i, 0);
+        const __m128 vu = (__m128) __lsx_vld(u + i, 0);
+        const __m128 sig = __lsx_vfdiv_s(one, __lsx_vfadd_s(one, lsx_fast_exp4(__lsx_vfsub_s(zero, vg))));
+        const __m128 silu = __lsx_vfmul_s(vg, sig);
+        const float s4[4] = {
+            sq::fp16_to_fp32(sxd[i + 0]), sq::fp16_to_fp32(sxd[i + 1]),
+            sq::fp16_to_fp32(sxd[i + 2]), sq::fp16_to_fp32(sxd[i + 3])};
+        const __m128 vs = (__m128) __lsx_vld(s4, 0);
+        __lsx_vst((__m128i) __lsx_vfmul_s(__lsx_vfmul_s(silu, vu), vs), out + i, 0);
+    }
+    for (; i < n; ++i) {
+        const float gi = g[i];
+        out[i] = (gi / (1.0f + std::exp(-gi))) * u[i] * sq::fp16_to_fp32(sxd[i]);
+    }
+#else
+    for (int i = 0; i < n; ++i) {
+        const float gi = g[i];
+        out[i] = (gi / (1.0f + std::exp(-gi))) * u[i] * sq::fp16_to_fp32(sxd[i]);
+    }
+#endif
+}
+
 // Fast LSX 4-wide expf (~1e-6 rel err) + gated hyper-connection read: out[i] = mean_s(hn[s,i] * sigmoid(g[s,i])).
 inline void hc_sigmoid_mean_fast(float* out, const float* hn, const float* g, int hc, int D) noexcept {
 #if defined(__loongarch_sx)
-    auto fast_exp4 = [](__m128 x) -> __m128 {
-        const __m128 hi = (__m128) __lsx_vreplgr2vr_w(0x42b00000);
-        const __m128 lo = (__m128) __lsx_vreplgr2vr_w(0xc2ae0000);
-        x = __lsx_vfmin_s(__lsx_vfmax_s(x, lo), hi);
-        const __m128 log2e = (__m128) __lsx_vreplgr2vr_w(0x3fb8aa3b);
-        const __m128 ln2_hi = (__m128) __lsx_vreplgr2vr_w(0x3f317200);
-        const __m128 ln2_lo = (__m128) __lsx_vreplgr2vr_w(0x35bfbe8e);
-        const __m128 c0 = (__m128) __lsx_vreplgr2vr_w(0x3f800000);
-        const __m128 c1 = (__m128) __lsx_vreplgr2vr_w(0x3f000000);
-        const __m128 c2 = (__m128) __lsx_vreplgr2vr_w(0x3e2aaaab);
-        const __m128 c3 = (__m128) __lsx_vreplgr2vr_w(0x3d2aaaab);
-        const __m128 c4 = (__m128) __lsx_vreplgr2vr_w(0x3c088889);
-        const __m128 t = __lsx_vfmul_s(x, log2e);
-        const __m128i ki = __lsx_vftint_w_s(t);
-        const __m128 kf = __lsx_vffint_s_w(ki);
-        const __m128 r = __lsx_vfsub_s(__lsx_vfsub_s(x, __lsx_vfmul_s(kf, ln2_hi)), __lsx_vfmul_s(kf, ln2_lo));
-        __m128 p = __lsx_vfmadd_s(c4, r, c3);
-        p = __lsx_vfmadd_s(p, r, c2);
-        p = __lsx_vfmadd_s(p, r, c1);
-        p = __lsx_vfmadd_s(p, r, c0);
-        p = __lsx_vfmadd_s(p, r, c0);
-        const __m128 pow2 = (__m128) __lsx_vslli_w(__lsx_vadd_w(ki, __lsx_vreplgr2vr_w(127)), 23);
-        return __lsx_vfmul_s(p, pow2);
-    };
     const __m128 one = (__m128) __lsx_vreplgr2vr_w(0x3f800000);
     const __m128 zero = (__m128) __lsx_vreplgr2vr_w(0);
     const float inv_hc = 1.0f / (float) hc;
@@ -544,7 +577,7 @@ inline void hc_sigmoid_mean_fast(float* out, const float* hn, const float* g, in
         for (int s = 0; s < hc; ++s) {
             const __m128 vg = (__m128) __lsx_vld(g + (size_t) s * D + i, 0);
             const __m128 vh = (__m128) __lsx_vld(hn + (size_t) s * D + i, 0);
-            const __m128 sig = __lsx_vfdiv_s(one, __lsx_vfadd_s(one, fast_exp4(__lsx_vfsub_s(zero, vg))));
+            const __m128 sig = __lsx_vfdiv_s(one, __lsx_vfadd_s(one, lsx_fast_exp4(__lsx_vfsub_s(zero, vg))));
             acc = __lsx_vfmadd_s(vh, sig, acc);
         }
         __lsx_vst((__m128i) __lsx_vfmul_s(acc, vinv), out + i, 0);
@@ -934,8 +967,12 @@ inline void mv_s3k_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
                 const __m128i f1 = __lsx_vand_v(__lsx_vseq_b(__lsx_vand_v(g1, bm), bm), bv);
                 const __m128i f2 = __lsx_vand_v(__lsx_vseq_b(__lsx_vand_v(g2, bm), bm), bv);
                 const __m128i f3 = __lsx_vand_v(__lsx_vseq_b(__lsx_vand_v(g3, bm), bm), bv);
-                const int32_t dot_u = lsx_dot4_small(__lsx_vor_v(u0, f0), __lsx_vor_v(u1, f1),
-                                                     __lsx_vor_v(u2, f2), __lsx_vor_v(u3, f3), xg[g].qs);
+                // Exact i16 accumulation: u in [0..7] => max |h| <= 4 * 2 * 7 * 127 = 7112 << 32767.
+                __m128i h = dot16_i8_h_init(__lsx_vor_v(u0, f0), __lsx_vld(xg[g].qs, 0));
+                h = dot16_i8_h_acc(h, __lsx_vor_v(u1, f1), __lsx_vld(xg[g].qs, 16));
+                h = dot16_i8_h_acc(h, __lsx_vor_v(u2, f2), __lsx_vld(xg[g].qs, 32));
+                h = dot16_i8_h_acc(h, __lsx_vor_v(u3, f3), __lsx_vld(xg[g].qs, 48));
+                const int32_t dot_u = hsum_i16(h);
                 sumf += (d0 * (float) blk[2 + g]) * ((float) dot_u * xg[g].d - 3.5f * xg[g].s);
             }
         }

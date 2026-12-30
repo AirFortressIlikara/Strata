@@ -767,9 +767,7 @@ int main(int argc, char** argv) {
                 const size_t e_dn_rb = (size_t) (c.I_moe / 256) * (size_t) q4::sk_bytes((int) ee.dn_code_id);
                 q4f::mv_expert_q8_fast((int) ee.gu_code_id, w_gu, e_gu_rb, 2 * c.I_moe, c.D,
                                        qx_rot.data(), e8p_tab, gu.data());
-                for (int i = 0; i < c.I_moe; ++i) {
-                    act[i] = q4r::siluf(gu[i]) * gu[c.I_moe + i] * sq::fp16_to_fp32(sxd[i]);
-                }
+                q4f::moe_silu_mul_fp16_fast(act.data(), gu.data(), gu.data() + c.I_moe, sxd, c.I_moe);
                 fwht128_inplace(act.data(), c.I_moe);
                 q4f::quantize_q8_1_g64_fast(act.data(), q_act.data(), (size_t) c.I_moe);
                 q4f::mv_expert_q8_fast((int) ee.dn_code_id, w_dn, e_dn_rb, c.D, c.I_moe,
