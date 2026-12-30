@@ -52,6 +52,18 @@ static inline __m128i dot16_i8_small_acc(__m128i acc, __m128i va, __m128i vb) {
     return __lsx_vadd_w(acc, __lsx_vhaddw_w_h(p, p));
 }
 
+// Accumulate 16 int8xint8 products directly into 8xint16 lanes (2 insns vs 4).
+// Caller must guarantee sum of |a[i]*b[i]| per lane <= 32767 (e.g. 4 calls of S1.5/S2_E8P).
+static inline __m128i dot16_i8_h_init(__m128i va, __m128i vb) {
+    return __lsx_vmaddwod_h_b(__lsx_vmulwev_h_b(va, vb), va, vb);
+}
+static inline __m128i dot16_i8_h_acc(__m128i h, __m128i va, __m128i vb) {
+    return __lsx_vmaddwod_h_b(__lsx_vmaddwev_h_b(h, va, vb), va, vb);
+}
+static inline int32_t hsum_i16(__m128i h) {
+    return hsum_i32(__lsx_vhaddw_w_h(h, h));
+}
+
 static inline __m128i dot16_i8_safe_acc(__m128i acc, __m128i va, __m128i vb) {
     const __m128i ev = __lsx_vmulwev_h_b(va, vb);
     const __m128i od = __lsx_vmulwod_h_b(va, vb);
@@ -750,47 +762,43 @@ inline void mv_s15_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
             const uint8_t* pl = blk + 6;
             const sk::BlockQ8_1_G64* xg = qx + (size_t) sb * 4;
             uint64_t a0, a1, a2, a3, a4, b0, b1, b2, b3, b4;
-            __m128i acc0 = __lsx_vreplgr2vr_w(0);
-            __m128i acc1 = __lsx_vreplgr2vr_w(0);
-            __m128i acc2 = __lsx_vreplgr2vr_w(0);
-            __m128i acc3 = __lsx_vreplgr2vr_w(0);
-
+            // Exact i16 accumulation across 64 elements: max |h| <= 4 * 2 * 1 * 127 = 1016 << 32767.
             unpack8(pl + 0, a0, a1, a2, a3, a4);
-            acc0 = dot16_i8_small_acc(acc0, pack_v16(a0, a1), __lsx_vld(xg[0].qs, 0));
-            acc0 = dot16_i8_small_acc(acc0, pack_v16(a2, a3), __lsx_vld(xg[0].qs, 16));
+            __m128i acc0 = dot16_i8_h_init(pack_v16(a0, a1), __lsx_vld(xg[0].qs, 0));
+            acc0 = dot16_i8_h_acc(acc0, pack_v16(a2, a3), __lsx_vld(xg[0].qs, 16));
 
             unpack8(pl + 8, b0, b1, b2, b3, b4);
-            acc0 = dot16_i8_small_acc(acc0, pack_v16(a4, b0), __lsx_vld(xg[0].qs, 32));
-            acc0 = dot16_i8_small_acc(acc0, pack_v16(b1, b2), __lsx_vld(xg[0].qs, 48));
-            acc1 = dot16_i8_small_acc(acc1, pack_v16(b3, b4), __lsx_vld(xg[1].qs, 0));
+            acc0 = dot16_i8_h_acc(acc0, pack_v16(a4, b0), __lsx_vld(xg[0].qs, 32));
+            acc0 = dot16_i8_h_acc(acc0, pack_v16(b1, b2), __lsx_vld(xg[0].qs, 48));
+            __m128i acc1 = dot16_i8_h_init(pack_v16(b3, b4), __lsx_vld(xg[1].qs, 0));
 
             unpack8(pl + 16, a0, a1, a2, a3, a4);
-            acc1 = dot16_i8_small_acc(acc1, pack_v16(a0, a1), __lsx_vld(xg[1].qs, 16));
-            acc1 = dot16_i8_small_acc(acc1, pack_v16(a2, a3), __lsx_vld(xg[1].qs, 32));
+            acc1 = dot16_i8_h_acc(acc1, pack_v16(a0, a1), __lsx_vld(xg[1].qs, 16));
+            acc1 = dot16_i8_h_acc(acc1, pack_v16(a2, a3), __lsx_vld(xg[1].qs, 32));
 
             unpack8(pl + 24, b0, b1, b2, b3, b4);
-            acc1 = dot16_i8_small_acc(acc1, pack_v16(a4, b0), __lsx_vld(xg[1].qs, 48));
-            acc2 = dot16_i8_small_acc(acc2, pack_v16(b1, b2), __lsx_vld(xg[2].qs, 0));
-            acc2 = dot16_i8_small_acc(acc2, pack_v16(b3, b4), __lsx_vld(xg[2].qs, 16));
+            acc1 = dot16_i8_h_acc(acc1, pack_v16(a4, b0), __lsx_vld(xg[1].qs, 48));
+            __m128i acc2 = dot16_i8_h_init(pack_v16(b1, b2), __lsx_vld(xg[2].qs, 0));
+            acc2 = dot16_i8_h_acc(acc2, pack_v16(b3, b4), __lsx_vld(xg[2].qs, 16));
 
             unpack8(pl + 32, a0, a1, a2, a3, a4);
-            acc2 = dot16_i8_small_acc(acc2, pack_v16(a0, a1), __lsx_vld(xg[2].qs, 32));
-            acc2 = dot16_i8_small_acc(acc2, pack_v16(a2, a3), __lsx_vld(xg[2].qs, 48));
+            acc2 = dot16_i8_h_acc(acc2, pack_v16(a0, a1), __lsx_vld(xg[2].qs, 32));
+            acc2 = dot16_i8_h_acc(acc2, pack_v16(a2, a3), __lsx_vld(xg[2].qs, 48));
 
             unpack8(pl + 40, b0, b1, b2, b3, b4);
-            acc3 = dot16_i8_small_acc(acc3, pack_v16(a4, b0), __lsx_vld(xg[3].qs, 0));
-            acc3 = dot16_i8_small_acc(acc3, pack_v16(b1, b2), __lsx_vld(xg[3].qs, 16));
-            acc3 = dot16_i8_small_acc(acc3, pack_v16(b3, b4), __lsx_vld(xg[3].qs, 32));
+            __m128i acc3 = dot16_i8_h_init(pack_v16(a4, b0), __lsx_vld(xg[3].qs, 0));
+            acc3 = dot16_i8_h_acc(acc3, pack_v16(b1, b2), __lsx_vld(xg[3].qs, 16));
+            acc3 = dot16_i8_h_acc(acc3, pack_v16(b3, b4), __lsx_vld(xg[3].qs, 32));
 
             const uint64_t w0 = lut15.w[pl[48]], w1 = lut15.w[pl[49]], w2 = lut15.w[pl[50]], w3 = lut15.w[pl[51]];
-            acc3 = dot16_i8_small_acc(
+            acc3 = dot16_i8_h_acc(
                 acc3, pack_v16(w0 | (w1 << 40), (w1 >> 24) | (w2 << 16) | (w3 << 56)),
                 __lsx_vld(xg[3].qs, 48));
 
-            sumf += (d0 * (float) blk[2] * xg[0].d) * (float) hsum_i32(acc0);
-            sumf += (d0 * (float) blk[3] * xg[1].d) * (float) hsum_i32(acc1);
-            sumf += (d0 * (float) blk[4] * xg[2].d) * (float) hsum_i32(acc2);
-            sumf += (d0 * (float) blk[5] * xg[3].d) * (float) hsum_i32(acc3);
+            sumf += (d0 * (float) blk[2] * xg[0].d) * (float) hsum_i16(acc0);
+            sumf += (d0 * (float) blk[3] * xg[1].d) * (float) hsum_i16(acc1);
+            sumf += (d0 * (float) blk[4] * xg[2].d) * (float) hsum_i16(acc2);
+            sumf += (d0 * (float) blk[5] * xg[3].d) * (float) hsum_i16(acc3);
         }
         y[r] = sumf;
     }
@@ -855,7 +863,8 @@ inline void mv_s2e8p_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
             const sk::BlockQ8_1_G64* xg = qx + (size_t) sb * 4;
             for (int g = 0; g < 4; ++g) {
                 const uint8_t* gp = pl + g * 16;
-                __m128i acc = __lsx_vreplgr2vr_w(0);
+                // Exact i16 accumulation across 64 elements: |e8p| <= 3 => max |h| <= 4 * 2 * 3 * 127 = 3048 << 32767.
+                __m128i acc = __lsx_vreplgr2vr_h(0);
                 for (int k = 0; k < 4; ++k) {
                     const uint8_t* p = gp + k * 4;
                     const __m128i m0 = __lsx_vldrepl_d(e8p_tab + (size_t) p[0] * 8, 0);
@@ -865,9 +874,9 @@ inline void mv_s2e8p_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
                                                         __lsx_vreplgr2vr_b((int8_t) p[1]));
                     const __m128i sm = __lsx_vseq_b(__lsx_vand_v(s_vec, e8_bm), e8_bm);
                     const __m128i q16 = __lsx_vsub_b(__lsx_vxor_v(mag, sm), sm);
-                    acc = dot16_i8_small_acc(acc, q16, __lsx_vld(xg[g].qs + k * 16, 0));
+                    acc = dot16_i8_h_acc(acc, q16, __lsx_vld(xg[g].qs + k * 16, 0));
                 }
-                sumf += (d0 * (float) blk[2 + g] * xg[g].d) * (float) hsum_i32(acc);
+                sumf += (d0 * (float) blk[2 + g] * xg[g].d) * (float) hsum_i16(acc);
             }
         }
         y[r] = sumf;
