@@ -884,14 +884,24 @@ inline void mv_s15_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
 #endif
 }
 
-// Fast S2_E8P matrix-vector (code=7, 25.2% of Compact.strata experts; vshuf-free sign unpack).
+// Fast S2_E8P matrix-vector (code=7, 25.2% of Compact.strata experts;
+// precomputed 2 KB sign_mask[256] LUT eliminates per-block vrepl/vand/vseq).
 inline void mv_s2e8p_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
                              const sk::BlockQ8_1_G64* qx, const uint8_t* e8p_tab, float* y) {
     const int n_sb = cols / 256;
     const size_t sbb = (size_t) strata::q4lite::sk_bytes(7);
 #if defined(__loongarch_sx)
-    static const uint8_t k_e8_bm[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
-    const __m128i e8_bm = __lsx_vld(k_e8_bm, 0);
+    static const uint64_t* const k_sign_mask = []() -> const uint64_t* {
+        static uint64_t tab[256];
+        for (int b = 0; b < 256; ++b) {
+            uint64_t m = 0;
+            for (int j = 0; j < 8; ++j) {
+                if (b & (1 << j)) m |= 0xFFull << (j * 8);
+            }
+            tab[b] = m;
+        }
+        return tab;
+    }();
 #pragma omp parallel for schedule(static) if (rows >= 64)
     for (int r = 0; r < rows; ++r) {
         const uint8_t* row = w + (size_t) r * rb;
@@ -908,9 +918,9 @@ inline void mv_s2e8p_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
                     const __m128i m0 = __lsx_vldrepl_d(e8p_tab + (size_t) p[0] * 8, 0);
                     const __m128i m1 = __lsx_vldrepl_d(e8p_tab + (size_t) p[2] * 8, 0);
                     const __m128i mag = __lsx_vilvl_d(m1, m0);
-                    const __m128i s_vec = __lsx_vilvl_d(__lsx_vreplgr2vr_b((int8_t) p[3]),
-                                                        __lsx_vreplgr2vr_b((int8_t) p[1]));
-                    const __m128i sm = __lsx_vseq_b(__lsx_vand_v(s_vec, e8_bm), e8_bm);
+                    const __m128i s0 = __lsx_vldrepl_d(&k_sign_mask[p[1]], 0);
+                    const __m128i s1 = __lsx_vldrepl_d(&k_sign_mask[p[3]], 0);
+                    const __m128i sm = __lsx_vilvl_d(s1, s0);
                     return __lsx_vsub_b(__lsx_vxor_v(mag, sm), sm);
                 };
                 const __m128i q0 = load_e8p16(gp + 0);
