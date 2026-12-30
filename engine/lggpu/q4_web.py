@@ -80,6 +80,7 @@ HTML_PAGE = r"""<!doctype html>
 <header>
   <div class="title"><span class="dot"></span>Strata Qwen4-35B-A3B-Compact · LG200</div>
   <div class="controls">
+    <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input id="thinkToggle" type="checkbox" />思考</label>
     <label>max_tokens <input id="maxTok" type="number" min="16" max="512" value="128" /></label>
     <label>rep_pen <input id="repPen" type="number" step="0.01" min="1.0" max="1.5" value="1.05" /></label>
     <button id="clearBtn">清空对话</button>
@@ -106,6 +107,7 @@ const clearBtn = document.getElementById('clearBtn');
 const statusEl = document.getElementById('status');
 const maxTokEl = document.getElementById('maxTok');
 const repPenEl = document.getElementById('repPen');
+const thinkToggle = document.getElementById('thinkToggle');
 
 let history = [];
 let busy = false;
@@ -161,6 +163,7 @@ async function send() {
         messages: history,
         max_tokens: parseInt(maxTokEl.value || '128', 10),
         rep_pen: parseFloat(repPenEl.value || '1.05'),
+        enable_thinking: !!thinkToggle.checked,
       }),
     });
     if (!resp.ok) {
@@ -219,7 +222,7 @@ class AppState:
         self.busy = False
 
 
-def build_prompt(messages, system_default=""):
+def build_prompt(messages, system_default="", enable_thinking=False):
     parts = []
     has_sys = any(m.get("role") == "system" for m in messages)
     if not has_sys and system_default:
@@ -227,8 +230,14 @@ def build_prompt(messages, system_default=""):
     for m in messages:
         role = m.get("role", "user")
         content = m.get("content", "")
-        parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
-    parts.append("<|im_start|>assistant\n")
+        if role == "assistant" and not enable_thinking:
+            parts.append(f"<|im_start|>assistant\n<think></think>{content}<|im_end|>\n")
+        else:
+            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+    if enable_thinking:
+        parts.append("<|im_start|>assistant\n<think>")
+    else:
+        parts.append("<|im_start|>assistant\n<think></think>")
     return "".join(parts)
 
 
@@ -278,6 +287,7 @@ def make_handler(state: AppState):
             messages = req.get("messages") or []
             max_tokens = max(1, min(int(req.get("max_tokens", 128)), 512))
             rep_pen = max(1.0, min(float(req.get("rep_pen", 1.05)), 1.5))
+            enable_thinking = bool(req.get("enable_thinking", False))
             if not messages:
                 self._send_json({"error": "empty messages"}, 400)
                 return
@@ -288,7 +298,7 @@ def make_handler(state: AppState):
 
             state.busy = True
             try:
-                prompt_text = build_prompt(messages, state.args.system)
+                prompt_text = build_prompt(messages, state.args.system, enable_thinking=enable_thinking)
                 prompt_ids = state.tok.encode(prompt_text)
                 if not prompt_ids:
                     self._send_json({"error": "empty prompt ids"}, 400)
