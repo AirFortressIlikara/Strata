@@ -177,7 +177,10 @@ inline void gdn_step(const Cfg& c, const float* qkv_in, const float* z_in, const
     const int k = c.conv_k;
     const int group = hv / hk;
 
-    std::vector<float> h(cd);
+    static thread_local std::vector<float> h;
+    if ((int) h.size() < cd) h.resize((size_t) cd);
+    float* hp = h.data();
+#pragma omp parallel for schedule(static) if (cd >= 1024)
     for (int i = 0; i < cd; ++i) {
         const float* hw = st.hist.data() + (size_t) i * (k - 1);
         const float* cw = conv_w + (size_t) i * k;
@@ -186,12 +189,12 @@ inline void gdn_step(const Cfg& c, const float* qkv_in, const float* z_in, const
         // Shift conv history left
         for (int j = 0; j < k - 2; ++j) st.hist[(size_t) i * (k - 1) + j] = hw[j + 1];
         st.hist[(size_t) i * (k - 1) + (k - 2)] = qkv_in[i];
-        h[i] = siluf(acc);
+        hp[i] = siluf(acc);
     }
 
-    float* q_all = h.data();
-    float* k_all = h.data() + kd;
-    float* v_all = h.data() + 2 * kd;
+    float* q_all = hp;
+    float* k_all = hp + kd;
+    float* v_all = hp + 2 * kd;
 
     for (int j = 0; j < hk; ++j) {
         l2_norm_head(q_all + (size_t) j * S, S, c.eps);
