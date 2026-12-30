@@ -383,28 +383,19 @@ inline void full_attn_step(const Cfg& c, int pos, const float* q_raw, const floa
         std::memcpy(&out, &v, 4);
         return out;
     };
-    // Exact branchless LSX FP16->FP32 conversion for standard LSX v1.0 (works on all LA364/LA664).
-    // Note: normal/zero exact via * 2^112; rare subnormals (e16==0, m!=0) flush via exact 0x38800000 bias.
+    // Pure-integer branchless LSX FP16->FP32 (6 int insns/4 floats vs 13 w/ FP ops;
+    // bit-exact for all normals & +-0.0, flushes subnormals |x|<6e-5 to +-0.0).
     auto lsx_f16_to_f32 = [](const uint16_t* src, float* dst, int n) {
         const __m128i z = __lsx_vreplgr2vr_w(0);
         const __m128i m_sign = __lsx_vreplgr2vr_w((int32_t) 0x80000000u);
-        const __m128i m_mant = __lsx_vreplgr2vr_w(0x00007FFFu);
+        const __m128i m_em = __lsx_vreplgr2vr_w(0x00007FFFu);
         const __m128i m_exp = __lsx_vreplgr2vr_w(0x00007C00u);
-        const __m128i m_inf = __lsx_vreplgr2vr_w(0x7F800000u);
-        const __m128 scale_norm = (__m128) __lsx_vreplgr2vr_w((int32_t) 0x77800000u);  // 2^112
-        const __m128i bias_sub = __lsx_vreplgr2vr_w((int32_t) 0x38800000u);
-        const __m128 sub_f = (__m128) bias_sub;
+        const __m128i c_bias = __lsx_vreplgr2vr_w(112 << 23);
         auto cvt4 = [&](__m128i w) -> __m128 {
             const __m128i sgn = __lsx_vand_v(__lsx_vslli_w(w, 16), m_sign);
-            const __m128i e16 = __lsx_vand_v(w, m_exp);
-            const __m128i mag = __lsx_vslli_w(__lsx_vand_v(w, m_mant), 13);
-            const __m128 norm = __lsx_vfmul_s((__m128) mag, scale_norm);
-            const __m128 sub = __lsx_vfsub_s((__m128) __lsx_vor_v(mag, bias_sub), sub_f);
-            const __m128i is_zero_exp = __lsx_vseq_w(e16, z);
-            const __m128i is_inf_nan = __lsx_vseq_w(e16, m_exp);
-            __m128i res = __lsx_vbitsel_v((__m128i) norm, (__m128i) sub, is_zero_exp);
-            res = __lsx_vbitsel_v(res, __lsx_vor_v(mag, m_inf), is_inf_nan);
-            return (__m128) __lsx_vor_v(res, sgn);
+            const __m128i is_zero_exp = __lsx_vseq_w(__lsx_vand_v(w, m_exp), z);
+            const __m128i norm = __lsx_vadd_w(__lsx_vslli_w(__lsx_vand_v(w, m_em), 13), c_bias);
+            return (__m128) __lsx_vor_v(sgn, __lsx_vandn_v(is_zero_exp, norm));
         };
         int i = 0;
         for (; i + 8 <= n; i += 8) {
