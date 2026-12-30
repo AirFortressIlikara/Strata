@@ -22,6 +22,7 @@
 
 #include "lggpu_blas.h"
 #include "q4_expert_dot_fast.hpp"
+#include "q4_prefill_batch.hpp"
 #include "q4lite_ref.hpp"
 #include "strata/q4lite/q4_file.hpp"
 #include "strata/q4lite/q4_ple.hpp"
@@ -608,6 +609,7 @@ int main(int argc, char** argv) {
     const int rep_win = 64;
     std::vector<int> recent_toks = prompt_ids;
     int cur_tok = prompt_ids[0];
+    int start_step = 0;
     std::vector<int> generated;
     if (!stream) {
         std::printf("q4lite_generate: layers=%d/%d n_prompt=%d n_gen=%d direct=%d ple=%d kv_fp16=%d rep_pen=%.2f\n",
@@ -615,7 +617,431 @@ int main(int argc, char** argv) {
                     kv_fp16 ? 1 : 0, rep_pen);
     }
 
-    for (int step = 0; step < total_steps; ++step) {
+    const int prefill_b = [] {
+        const char* s = std::getenv("Q4_PREFILL_B");
+        if (!s) return 0;
+        return std::max(0, std::min(std::atoi(s), 1024));
+    }();
+    if (prefill_b > 0 && n_prompt - 1 >= 32) {
+        namespace q4p = strata::lggpu::q4prefill;
+        q4p::ProjScratch psc;
+        std::vector<float> H_b, X_b, X_rot_b, Alpha_b, Sub_b, Moe_b;
+        std::vector<float> Hn_b, Rot_hc_b, Mid_b, G_b;
+        std::vector<float> Q_b, K_b, V_b, AttnY_b, Qkv_b, Zv_b, Av_b, Bv_b, GdnY_b;
+        std::vector<float> Rlog_b, ShG_b, ShU_b, ShAct_b, ShOut_b, ShS_b;
+        std::vector<float> aq_b, ag_b;
+        std::vector<sk::BlockQ8_1_G64> qx_hc_b, qx_d_b;
+        const int hcD = c.hcD();
+
+        auto alloc_lru_p = [&](int il, int eid, bool* hit) -> uint8_t* {
+            const uint32_t key = (uint32_t) (il * c.n_exp + eid);
+            auto it = lru_map.find(key);
+            if (it != lru_map.end()) {
+                lru_list.splice(lru_list.begin(), lru_list, it->second.it);
+                *hit = true;
+                return lru_pool[it->second.slot];
+            }
+            *hit = false;
+            size_t slot = 0;
+            if (!lru_free.empty()) {
+                slot = lru_free.back();
+                lru_free.pop_back();
+            } else {
+                const uint32_t victim = lru_list.back();
+                lru_list.pop_back();
+                auto vit = lru_map.find(victim);
+                slot = vit->second.slot;
+                lru_map.erase(vit);
+            }
+            lru_list.push_front(key);
+            lru_map[key] = LruEntry{slot, lru_list.begin()};
+            return lru_pool[slot];
+        };
+
+        constexpr int kExpTile = 8;
+        const int exp_gpu_min_m = [] {
+            const char* s = std::getenv("Q4_EXP_GPU_MIN_M");
+            if (!s) return 0;  // 0 = disabled unless set
+            return std::max(0, std::atoi(s));
+        }();
+        std::vector<float> gu_e((size_t) kExpTile * 2 * c.I_moe);
+        std::vector<float> act_e((size_t) kExpTile * c.I_moe);
+        std::vector<float> ye_e((size_t) kExpTile * c.D);
+        std::vector<sk::BlockQ8_1_G64> qact_e((size_t) kExpTile * (c.I_moe / sk::SUB_G));
+        std::vector<float> ex_gpu, egu_gpu, eact_gpu, eye_gpu;
+
+        while (n_prompt - 1 - start_step >= 32) {
+            const int B = std::min(prefill_b, n_prompt - 1 - start_step);
+            const auto t_c0 = Clock::now();
+            double td = 0, tg = 0, ta_ms = 0, te = 0, tio = 0, tple = 0;
+            double edq = 0, egm = 0, ddq = 0, dgm = 0;
+            size_t e_uniq = 0, e_hits = 0, e_bytes = 0, e_gpu_n = 0;
+
+            H_b.resize((size_t) B * hcD);
+            X_b.resize((size_t) B * c.D);
+            X_rot_b.resize((size_t) B * c.D);
+            Alpha_b.resize((size_t) B * c.hc);
+            Sub_b.resize((size_t) B * c.D);
+            Moe_b.resize((size_t) B * c.D);
+            Hn_b.resize((size_t) B * hcD);
+            Rot_hc_b.resize((size_t) B * hcD);
+            Mid_b.resize((size_t) B * c.hc_rank);
+            G_b.resize((size_t) B * hcD);
+            Q_b.resize((size_t) B * c.n_head * 2 * c.head_dim);
+            K_b.resize((size_t) B * c.kv_dim());
+            V_b.resize((size_t) B * c.kv_dim());
+            AttnY_b.resize((size_t) B * c.q_dim());
+            Qkv_b.resize((size_t) B * c.conv_dim());
+            Zv_b.resize((size_t) B * c.gdn_vdim());
+            Av_b.resize((size_t) B * c.gdn_vh);
+            Bv_b.resize((size_t) B * c.gdn_vh);
+            GdnY_b.resize((size_t) B * c.gdn_vdim());
+            Rlog_b.resize((size_t) B * c.n_exp);
+            ShG_b.resize((size_t) B * c.I_sh);
+            ShU_b.resize((size_t) B * c.I_sh);
+            ShAct_b.resize((size_t) B * c.I_sh);
+            ShOut_b.resize((size_t) B * c.D);
+            ShS_b.resize((size_t) B);
+            qx_hc_b.resize((size_t) B * (hcD / sk::SUB_G));
+            qx_d_b.resize((size_t) B * (c.D / sk::SUB_G));
+
+            for (int t = 0; t < B; ++t) {
+                const int tok = prompt_ids[start_step + t];
+                sk::dequant_sk_row(mmap_base + f.section_offset(1) + emb_t->off + (size_t) tok * emb_rb,
+                                   sk::SkCode::S8_K, tok_emb.data(), c.D);
+                fwht128_inplace(tok_emb.data(), c.D);
+                for (int s = 0; s < c.hc; ++s) {
+                    std::memcpy(H_b.data() + ((size_t) t * c.hc + s) * c.D, tok_emb.data(), (size_t) c.D * 4);
+                }
+            }
+
+            auto run_hc_batch = [&](const HcRefs& hr) {
+                const float inv_hc = 1.0f / (float) c.hc;
+#pragma omp parallel for schedule(static)
+                for (int t = 0; t < B; ++t) {
+                    const float* ht = H_b.data() + (size_t) t * hcD;
+                    float* hnt = Hn_b.data() + (size_t) t * hcD;
+                    float* rt = Rot_hc_b.data() + (size_t) t * hcD;
+                    for (int s = 0; s < c.hc; ++s) {
+                        q4r::rmsnorm_1pw(hnt + (size_t) s * c.D, ht + (size_t) s * c.D,
+                                         hr.norm_w + (size_t) s * c.D, c.D, c.eps);
+                        std::memcpy(rt + (size_t) s * c.D, hnt + (size_t) s * c.D, (size_t) c.D * 4);
+                        fwht128_inplace(rt + (size_t) s * c.D, c.D);
+                    }
+                    q4f::quantize_q8_1_g64_fast(rt, qx_hc_b.data() + (size_t) t * (hcD / sk::SUB_G), (size_t) hcD);
+                }
+                q4p::sk_mm_batch(hr.down.ptr, hr.down.code, hr.down.rows, hr.down.cols, hr.down.rb,
+                                 B, Rot_hc_b.data(), Mid_b.data(), psc, &ddq, &dgm);
+#pragma omp parallel for schedule(static)
+                for (int t = 0; t < B; ++t) {
+                    float* mp = Mid_b.data() + (size_t) t * c.hc_rank;
+                    for (int i = 0; i < c.hc_rank; ++i) mp[i] = q4r::siluf(mp[i] * inv_hc);
+                    fwht128_inplace(mp, c.hc_rank);
+                }
+                q4p::sk_mm_batch(hr.up.ptr, hr.up.code, hr.up.rows, hr.up.cols, hr.up.rb,
+                                 B, Mid_b.data(), G_b.data(), psc, &ddq, &dgm);
+#pragma omp parallel for schedule(static)
+                for (int t = 0; t < B; ++t) {
+                    float* at = Alpha_b.data() + (size_t) t * c.hc;
+                    sk_mv_q8_ref(hr.inject, qx_hc_b.data() + (size_t) t * (hcD / sk::SUB_G), at);
+                    for (int s = 0; s < c.hc; ++s) at[s] = 2.0f * q4r::sigmoidf(at[s] * inv_hc);
+                    float* xo = X_b.data() + (size_t) t * c.D;
+                    const float* hnt = Hn_b.data() + (size_t) t * hcD;
+                    const float* gt = G_b.data() + (size_t) t * hcD;
+                    for (int i = 0; i < c.D; ++i) {
+                        float acc = 0.0f;
+                        for (int s = 0; s < c.hc; ++s) {
+                            const size_t off = (size_t) s * c.D + i;
+                            acc += hnt[off] * q4r::sigmoidf(gt[off]);
+                        }
+                        xo[i] = acc * inv_hc;
+                    }
+                }
+            };
+
+            for (int il = 0; il < c.n_layers; ++il) {
+                const LayerRefs& lr = layer_refs[il];
+                auto t0 = Clock::now();
+                run_hc_batch(lr.attn_hc);
+#pragma omp parallel for schedule(static)
+                for (int t = 0; t < B; ++t) {
+                    std::memcpy(X_rot_b.data() + (size_t) t * c.D, X_b.data() + (size_t) t * c.D, (size_t) c.D * 4);
+                    fwht128_inplace(X_rot_b.data() + (size_t) t * c.D, c.D);
+                }
+                if (c.is_full(il)) {
+                    q4p::sk_mm_batch(lr.q_proj.ptr, lr.q_proj.code, lr.q_proj.rows, lr.q_proj.cols, lr.q_proj.rb,
+                                     B, X_rot_b.data(), Q_b.data(), psc, &ddq, &dgm);
+                    q4p::sk_mm_batch(lr.k_proj.ptr, lr.k_proj.code, lr.k_proj.rows, lr.k_proj.cols, lr.k_proj.rb,
+                                     B, X_rot_b.data(), K_b.data(), psc, &ddq, &dgm);
+                    q4p::sk_mm_batch(lr.v_proj.ptr, lr.v_proj.code, lr.v_proj.rows, lr.v_proj.cols, lr.v_proj.rb,
+                                     B, X_rot_b.data(), V_b.data(), psc, &ddq, &dgm);
+                    td += ms_since(t0);
+                    auto ta0 = Clock::now();
+                    q4p::full_attn_batch(c, start_step, B, Q_b.data(), K_b.data(), V_b.data(),
+                                         lr.q_norm, lr.k_norm, attn_st[il], AttnY_b.data(), aq_b, ag_b);
+#pragma omp parallel for schedule(static)
+                    for (int t = 0; t < B; ++t) {
+                        fwht128_inplace(AttnY_b.data() + (size_t) t * c.q_dim(), c.q_dim());
+                    }
+                    ta_ms += ms_since(ta0);
+                    t0 = Clock::now();
+                    q4p::sk_mm_batch(lr.o_proj.ptr, lr.o_proj.code, lr.o_proj.rows, lr.o_proj.cols, lr.o_proj.rb,
+                                     B, AttnY_b.data(), Sub_b.data(), psc, &ddq, &dgm);
+                    td += ms_since(t0);
+                } else {
+                    q4p::sk_mm_batch(lr.in_proj_qkv.ptr, lr.in_proj_qkv.code, lr.in_proj_qkv.rows, lr.in_proj_qkv.cols,
+                                     lr.in_proj_qkv.rb, B, X_rot_b.data(), Qkv_b.data(), psc, &ddq, &dgm);
+                    q4p::sk_mm_batch(lr.in_proj_z.ptr, lr.in_proj_z.code, lr.in_proj_z.rows, lr.in_proj_z.cols,
+                                     lr.in_proj_z.rb, B, X_rot_b.data(), Zv_b.data(), psc, &ddq, &dgm);
+                    q4p::bf16_mm_batch(lr.in_proj_a, c.gdn_vh, c.D, B, X_b.data(), Av_b.data());
+                    q4p::bf16_mm_batch(lr.in_proj_b, c.gdn_vh, c.D, B, X_b.data(), Bv_b.data());
+                    td += ms_since(t0);
+                    auto tg0 = Clock::now();
+                    for (int t = 0; t < B; ++t) {
+                        q4r::gdn_step(c, Qkv_b.data() + (size_t) t * c.conv_dim(),
+                                      Zv_b.data() + (size_t) t * c.gdn_vdim(),
+                                      Av_b.data() + (size_t) t * c.gdn_vh,
+                                      Bv_b.data() + (size_t) t * c.gdn_vh,
+                                      lr.conv1d_w, lr.A_log, lr.dt_bias, lr.norm_w, gdn_st[il],
+                                      GdnY_b.data() + (size_t) t * c.gdn_vdim());
+                        fwht128_inplace(GdnY_b.data() + (size_t) t * c.gdn_vdim(), c.gdn_vdim());
+                    }
+                    tg += ms_since(tg0);
+                    t0 = Clock::now();
+                    q4p::sk_mm_batch(lr.out_proj.ptr, lr.out_proj.code, lr.out_proj.rows, lr.out_proj.cols,
+                                     lr.out_proj.rb, B, GdnY_b.data(), Sub_b.data(), psc, &ddq, &dgm);
+                    td += ms_since(t0);
+                }
+#pragma omp parallel for schedule(static)
+                for (int t = 0; t < B; ++t) {
+                    q4r::hc_apply(c, Alpha_b.data() + (size_t) t * c.hc, Sub_b.data() + (size_t) t * c.D,
+                                  H_b.data() + (size_t) t * hcD);
+                }
+
+                t0 = Clock::now();
+                run_hc_batch(lr.mlp_hc);
+                q4p::bf16_mm_batch(lr.router_w, c.n_exp, c.D, B, X_b.data(), Rlog_b.data());
+#pragma omp parallel for schedule(static)
+                for (int t = 0; t < B; ++t) {
+                    std::memcpy(X_rot_b.data() + (size_t) t * c.D, X_b.data() + (size_t) t * c.D, (size_t) c.D * 4);
+                    fwht128_inplace(X_rot_b.data() + (size_t) t * c.D, c.D);
+                    q4f::quantize_q8_1_g64_fast(X_rot_b.data() + (size_t) t * c.D,
+                                                qx_d_b.data() + (size_t) t * (c.D / sk::SUB_G), (size_t) c.D);
+                }
+                q4p::sk_mm_batch(lr.sh_gate.ptr, lr.sh_gate.code, lr.sh_gate.rows, lr.sh_gate.cols, lr.sh_gate.rb,
+                                 B, X_rot_b.data(), ShG_b.data(), psc, &ddq, &dgm);
+                q4p::sk_mm_batch(lr.sh_up.ptr, lr.sh_up.code, lr.sh_up.rows, lr.sh_up.cols, lr.sh_up.rb,
+                                 B, X_rot_b.data(), ShU_b.data(), psc, &ddq, &dgm);
+#pragma omp parallel for schedule(static)
+                for (int t = 0; t < B; ++t) {
+                    lggpu_swiglu_f32(ShAct_b.data() + (size_t) t * c.I_sh,
+                                     ShG_b.data() + (size_t) t * c.I_sh,
+                                     ShU_b.data() + (size_t) t * c.I_sh, c.I_sh);
+                    fwht128_inplace(ShAct_b.data() + (size_t) t * c.I_sh, c.I_sh);
+                }
+                q4p::sk_mm_batch(lr.sh_down.ptr, lr.sh_down.code, lr.sh_down.rows, lr.sh_down.cols, lr.sh_down.rb,
+                                 B, ShAct_b.data(), ShOut_b.data(), psc, &ddq, &dgm);
+                q4p::bf16_mm_batch(lr.sh_gate_s, 1, c.D, B, X_b.data(), ShS_b.data());
+                std::fill(Moe_b.begin(), Moe_b.end(), 0.0f);
+#pragma omp parallel for schedule(static)
+                for (int t = 0; t < B; ++t) {
+                    lggpu_axpy_f32(Moe_b.data() + (size_t) t * c.D, ShOut_b.data() + (size_t) t * c.D,
+                                   q4r::sigmoidf(ShS_b[t]), c.D);
+                }
+                td += ms_since(t0);
+
+                // Group routed experts by eid: each unique expert is read ONCE per chunk,
+                // prefetched asynchronously via IoPool, and executed in unpack-once tiles of up to 8 tokens!
+                std::vector<std::vector<std::pair<int, float>>> by_e((size_t) c.n_exp);
+                for (int t = 0; t < B; ++t) {
+                    q4r::router_topk(c, Rlog_b.data() + (size_t) t * c.n_exp, exp_ids, exp_ws);
+                    for (int k = 0; k < c.top_k; ++k) {
+                        by_e[exp_ids[k]].push_back({t, exp_ws[k]});
+                    }
+                }
+                std::vector<int> active_eids;
+                active_eids.reserve(c.n_exp);
+                for (int eid = 0; eid < c.n_exp; ++eid) {
+                    if (!by_e[eid].empty()) active_eids.push_back(eid);
+                }
+                const int n_act = (int) active_eids.size();
+                std::vector<uint8_t*> act_slabs((size_t) n_act, nullptr);
+                std::vector<uint8_t> act_inflight((size_t) n_act, 0);
+                constexpr int kPfWin = 16;
+                int pf_next = 0;
+                auto submit_pf = [&](int upto) {
+                    while (pf_next < n_act && pf_next < upto) {
+                        const int eid = active_eids[pf_next];
+                        const auto& ee = f.expert(il, eid);
+                        bool is_hit = false;
+                        uint8_t* slab = alloc_lru_p(il, eid, &is_hit);
+                        act_slabs[pf_next] = slab;
+                        if (is_hit) {
+                            ++e_hits;
+                        } else {
+                            io_worker.submit(10000 + pf_next, f.expert_file_offset(il, eid), slab, (size_t) ee.body_bytes);
+                            act_inflight[pf_next] = 1;
+                            e_bytes += (size_t) ee.body_bytes;
+                        }
+                        ++pf_next;
+                    }
+                };
+                submit_pf(kPfWin);
+                for (int ai = 0; ai < n_act; ++ai) {
+                    const int eid = active_eids[ai];
+                    ++e_uniq;
+                    const auto& ee = f.expert(il, eid);
+                    uint8_t* slab = act_slabs[ai];
+                    if (act_inflight[ai]) {
+                        const auto ti0 = Clock::now();
+                        if (!io_worker.wait(10000 + ai)) {
+                            std::fprintf(stderr, "FAIL prefill pread L%d e%d\n", il, eid);
+                            return 1;
+                        }
+                        tio += ms_since(ti0);
+                    }
+                    submit_pf(ai + 1 + kPfWin);
+                    const auto te0 = Clock::now();
+                    const uint8_t* w_gu = slab + (size_t) c.I_moe * 2;
+                    const uint8_t* w_dn = slab + ee.dn_offset;
+                    const auto* sxd = reinterpret_cast<const uint16_t*>(slab);
+                    const size_t e_gu_rb = (size_t) (c.D / 256) * (size_t) q4::sk_bytes((int) ee.gu_code_id);
+                    const size_t e_dn_rb = (size_t) (c.I_moe / 256) * (size_t) q4::sk_bytes((int) ee.dn_code_id);
+                    const auto& toks = by_e[eid];
+                    const int m_e = (int) toks.size();
+                    bool did_gpu = false;
+                    if (exp_gpu_min_m > 0 && m_e >= exp_gpu_min_m) {
+                        ex_gpu.resize((size_t) m_e * c.D);
+                        egu_gpu.resize((size_t) m_e * 2 * c.I_moe);
+                        eact_gpu.resize((size_t) m_e * c.I_moe);
+                        eye_gpu.resize((size_t) m_e * c.D);
+                        for (int k = 0; k < m_e; ++k) {
+                            std::memcpy(ex_gpu.data() + (size_t) k * c.D,
+                                        X_rot_b.data() + (size_t) toks[k].first * c.D, (size_t) c.D * 4);
+                        }
+                        if (q4p::exp_gpu_mm((int) ee.gu_code_id, w_gu, e_gu_rb, 2 * c.I_moe, c.D,
+                                            e8p_tab, m_e, ex_gpu.data(), egu_gpu.data(), psc, &edq, &egm)) {
+#pragma omp parallel for schedule(static) if (m_e >= 8)
+                            for (int k = 0; k < m_e; ++k) {
+                                float* gp = egu_gpu.data() + (size_t) k * (2 * c.I_moe);
+                                float* ap = eact_gpu.data() + (size_t) k * c.I_moe;
+                                q4f::moe_silu_mul_fp16_fast(ap, gp, gp + c.I_moe, sxd, c.I_moe);
+                                fwht128_inplace(ap, c.I_moe);
+                            }
+                            if (q4p::exp_gpu_mm((int) ee.dn_code_id, w_dn, e_dn_rb, c.D, c.I_moe,
+                                                e8p_tab, m_e, eact_gpu.data(), eye_gpu.data(), psc, &edq, &egm)) {
+                                for (int k = 0; k < m_e; ++k) {
+                                    lggpu_axpy_f32(Moe_b.data() + (size_t) toks[k].first * c.D,
+                                                   eye_gpu.data() + (size_t) k * c.D,
+                                                   toks[k].second, c.D);
+                                }
+                                did_gpu = true;
+                                ++e_gpu_n;
+                            }
+                        }
+                    }
+                    if (!did_gpu) for (int off = 0; off < m_e; off += kExpTile) {
+                        const int nt = std::min(kExpTile, m_e - off);
+                        const sk::BlockQ8_1_G64* qx_ptrs[kExpTile];
+                        const sk::BlockQ8_1_G64* qact_ptrs[kExpTile];
+                        float* gu_ptrs[kExpTile];
+                        float* ye_ptrs[kExpTile];
+                        for (int k = 0; k < nt; ++k) {
+                            qx_ptrs[k] = qx_d_b.data() + (size_t) toks[off + k].first * (c.D / sk::SUB_G);
+                            gu_ptrs[k] = gu_e.data() + (size_t) k * (2 * c.I_moe);
+                            qact_ptrs[k] = qact_e.data() + (size_t) k * (c.I_moe / sk::SUB_G);
+                            ye_ptrs[k] = ye_e.data() + (size_t) k * c.D;
+                        }
+                        q4p::mm_expert_q8_batch((int) ee.gu_code_id, w_gu, e_gu_rb, 2 * c.I_moe, c.D,
+                                                qx_ptrs, e8p_tab, gu_ptrs, nt);
+                        for (int k = 0; k < nt; ++k) {
+                            float* ap = act_e.data() + (size_t) k * c.I_moe;
+                            q4f::moe_silu_mul_fp16_fast(ap, gu_ptrs[k], gu_ptrs[k] + c.I_moe, sxd, c.I_moe);
+                            fwht128_inplace(ap, c.I_moe);
+                            q4f::quantize_q8_1_g64_fast(ap, qact_e.data() + (size_t) k * (c.I_moe / sk::SUB_G),
+                                                        (size_t) c.I_moe);
+                        }
+                        q4p::mm_expert_q8_batch((int) ee.dn_code_id, w_dn, e_dn_rb, c.D, c.I_moe,
+                                                qact_ptrs, e8p_tab, ye_ptrs, nt);
+                        for (int k = 0; k < nt; ++k) {
+                            lggpu_axpy_f32(Moe_b.data() + (size_t) toks[off + k].first * c.D, ye_ptrs[k],
+                                           toks[off + k].second, c.D);
+                        }
+                    }
+                    te += ms_since(te0);
+                }
+
+#pragma omp parallel for schedule(static)
+                for (int t = 0; t < B; ++t) {
+                    q4r::hc_apply(c, Alpha_b.data() + (size_t) t * c.hc, Moe_b.data() + (size_t) t * c.D,
+                                  H_b.data() + (size_t) t * hcD);
+                }
+
+                if (ple_fd >= 0 && il == 1) {
+                    const auto tp0 = Clock::now();
+                    for (int t = 0; t < B; ++t) {
+                        const int tok = prompt_ids[start_step + t];
+                        uint32_t row_ids[16];
+                        const int32_t tok_arr[1] = {tok};
+                        ple_hash.rows(tok_arr, 1, ple_ctx, row_ids);
+                        ple_ctx[0] = ple_ctx[1];
+                        ple_ctx[1] = tok;
+                        uint8_t raw_row[72];
+                        for (int hh = 0; hh < 16; ++hh) {
+                            const uint64_t off = 4096ull + (uint64_t) row_ids[hh] * 72ull;
+                            if (pread_exact(ple_fd, off, raw_row, 72)) {
+                                decode_iq4nl_128(raw_row, ple_emb.data() + hh * 128);
+                            } else {
+                                std::memset(ple_emb.data() + hh * 128, 0, 128 * 4);
+                            }
+                        }
+                        fwht128_inplace(ple_emb.data(), fc.ple_dim);
+                        sk_mv_ref(ple_ref.key_proj, ple_emb.data(), ple_key.data(), qx_tmp.data());
+                        hc_norm_branches(ple_kn.data(), ple_key.data(), ple_ref.norm_key, c.hc, c.D, c.eps);
+                        sk_mv_ref(ple_ref.value_proj, ple_emb.data(), ple_val.data(), qx_tmp.data());
+                        float* ht = H_b.data() + (size_t) t * hcD;
+                        hc_norm_branches(ple_qn.data(), ht, ple_ref.norm_query, c.hc, c.D, c.eps);
+                        const float inv_sqD = 1.0f / std::sqrt((float) c.D);
+                        for (int s = 0; s < c.hc; ++s) {
+                            float acc = 0.0f;
+                            lggpu_dot_f32(&acc, ple_kn.data() + (size_t) s * c.D,
+                                          ple_qn.data() + (size_t) s * c.D, c.D);
+                            float gate = acc * inv_sqD;
+                            const float sgn = gate > 0.0f ? 1.0f : (gate < 0.0f ? -1.0f : 0.0f);
+                            gate = std::sqrt(std::max(std::fabs(gate), 1e-6f)) * sgn;
+                            const float sg = q4r::sigmoidf(gate);
+                            float* gvs = ple_gv.data() + (size_t) s * c.D;
+                            for (int d = 0; d < c.D; ++d) gvs[d] = sg * ple_val[d];
+                        }
+                        hc_norm_branches(ple_gvn.data(), ple_gv.data(), ple_ref.norm_conv, c.hc, c.D, c.eps);
+                        const int K = fc.ple_conv_k;
+                        const int dil = fc.ngram;
+                        for (int ch = 0; ch < hcD; ++ch) {
+                            float* hc_hist = ple_hist.data() + (size_t) ch * ple_win;
+                            const float* w = ple_ref.conv1d_w + (size_t) ch * K;
+                            float conv = ple_gvn[ch] * w[K - 1];
+                            for (int j = 0; j < K - 1; ++j) {
+                                const int lag = (K - 1 - j) * dil;
+                                conv += hc_hist[ple_win - lag] * w[j];
+                            }
+                            for (int j = 0; j < ple_win - 1; ++j) hc_hist[j] = hc_hist[j + 1];
+                            hc_hist[ple_win - 1] = ple_gvn[ch];
+                            ht[ch] += ple_gv[ch] + q4r::siluf(conv);
+                        }
+                    }
+                    tple += ms_since(tp0);
+                }
+            }
+            const double tot_ms = ms_since(t_c0);
+            std::printf("prefill_batch [%d..%d): %.2f s (%.2f ms/tok | dense=%.1f[dq=%.0f gm=%.0f] gdn=%.1f attn=%.1f exp=%.1f[dq=%.0f gm=%.0f gpu=%zu/%zu] io=%.1f/%.1fMiB ple=%.1f hit=%zu/%zu)\n",
+                        start_step, start_step + B, tot_ms / 1e3, tot_ms / B,
+                        td, ddq, dgm, tg, ta_ms, te, edq, egm, e_gpu_n, e_uniq, tio, e_bytes / 1048576.0, tple, e_hits, e_uniq);
+            start_step += B;
+        }
+        cur_tok = prompt_ids[start_step];
+    }
+
+    for (int step = start_step; step < total_steps; ++step) {
         const bool is_prefill = (step + 1 < n_prompt);
         const auto t_step0 = Clock::now();
         double t_io_ms = 0.0, t_exp_ms = 0.0, t_attn_ms = 0.0, t_hc_ms = 0.0, t_gdn_core_ms = 0.0;
