@@ -897,18 +897,23 @@ inline void mv_s2e8p_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
             for (int g = 0; g < 4; ++g) {
                 const uint8_t* gp = pl + g * 16;
                 // Exact i16 accumulation across 64 elements: |e8p| <= 3 => max |h| <= 4 * 2 * 3 * 127 = 3048 << 32767.
-                __m128i acc = __lsx_vreplgr2vr_h(0);
-                for (int k = 0; k < 4; ++k) {
-                    const uint8_t* p = gp + k * 4;
+                auto load_e8p16 = [&](const uint8_t* p) -> __m128i {
                     const __m128i m0 = __lsx_vldrepl_d(e8p_tab + (size_t) p[0] * 8, 0);
                     const __m128i m1 = __lsx_vldrepl_d(e8p_tab + (size_t) p[2] * 8, 0);
                     const __m128i mag = __lsx_vilvl_d(m1, m0);
                     const __m128i s_vec = __lsx_vilvl_d(__lsx_vreplgr2vr_b((int8_t) p[3]),
                                                         __lsx_vreplgr2vr_b((int8_t) p[1]));
                     const __m128i sm = __lsx_vseq_b(__lsx_vand_v(s_vec, e8_bm), e8_bm);
-                    const __m128i q16 = __lsx_vsub_b(__lsx_vxor_v(mag, sm), sm);
-                    acc = dot16_i8_h_acc(acc, q16, __lsx_vld(xg[g].qs + k * 16, 0));
-                }
+                    return __lsx_vsub_b(__lsx_vxor_v(mag, sm), sm);
+                };
+                const __m128i q0 = load_e8p16(gp + 0);
+                const __m128i q1 = load_e8p16(gp + 4);
+                const __m128i q2 = load_e8p16(gp + 8);
+                const __m128i q3 = load_e8p16(gp + 12);
+                __m128i acc = dot16_i8_h_init(q0, __lsx_vld(xg[g].qs, 0));
+                acc = dot16_i8_h_acc(acc, q1, __lsx_vld(xg[g].qs, 16));
+                acc = dot16_i8_h_acc(acc, q2, __lsx_vld(xg[g].qs, 32));
+                acc = dot16_i8_h_acc(acc, q3, __lsx_vld(xg[g].qs, 48));
                 sumf += (d0 * (float) blk[2 + g] * xg[g].d) * (float) hsum_i16(acc);
             }
         }
@@ -1013,7 +1018,12 @@ inline void mv_s4k_q8_fast(const uint8_t* w, size_t rb, int rows, int cols,
                 const __m128i u1 = __lsx_vilvh_b(o0, e0);
                 const __m128i u2 = __lsx_vilvl_b(o1, e1);
                 const __m128i u3 = __lsx_vilvh_b(o1, e1);
-                const int32_t dot_u = lsx_dot4_small(u0, u1, u2, u3, xg[g].qs);
+                // Exact i16 accumulation: u in [0..15] => max |h| <= 4 * 2 * 15 * 127 = 15240 << 32767.
+                __m128i h = dot16_i8_h_init(u0, __lsx_vld(xg[g].qs, 0));
+                h = dot16_i8_h_acc(h, u1, __lsx_vld(xg[g].qs, 16));
+                h = dot16_i8_h_acc(h, u2, __lsx_vld(xg[g].qs, 32));
+                h = dot16_i8_h_acc(h, u3, __lsx_vld(xg[g].qs, 48));
+                const int32_t dot_u = hsum_i16(h);
                 sumf += (d0 * (float) blk[2 + g]) * ((float) dot_u * xg[g].d - 7.5f * xg[g].s);
             }
         }
